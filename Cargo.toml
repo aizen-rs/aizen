@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aizen",
+    "crates/aizen-core",
+    "crates/aizen-scan",
+    "crates/aizen-gate",
+    "crates/aizen-tunnel",
+]

@@ -1,0 +1,12 @@
+[package]
+name = "aizen-gate"
+version = "0.0.0"
+edition = "2021"
+description = "Reserved for Aizen — Post-Quantum Cryptography (PQC) security infrastructure in Rust."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aizen-rs/aizen"
+homepage = "https://aizen.today"
+keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
+categories = ["cryptography", "network-programming"]
+
+[dependencies]
