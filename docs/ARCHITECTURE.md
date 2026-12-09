@@ -12,7 +12,7 @@ Aizen 是可嵌入 Rust 应用的后量子 TLS 工具套件，覆盖端点评估
 | `aizen-tunnel` | 双向认证、强制混合密钥交换与转发 |
 | `aizen` | CLI 参数、运行编排、报告渲染与退出码 |
 
-CLI 通过 `aizen-scan` 运行巡检。Core 提供共享安全契约。网关与隧道的职责用于后续实现。
+CLI 通过 `aizen-scan` 运行巡检。Core 提供共享安全契约。CLI 通过 `aizen-gate` 启动网关。隧道职责用于后续实现。
 
 ## TLS 配置
 
@@ -55,6 +55,14 @@ aizen scan www.example.com --policy hybrid-required --fail-on-vulnerable
 
 目标文件每行一个地址，支持空行和以 `#` 开头的注释。CLI 默认使用 WebPKI 公共根，库调用方可以传入自己的信任根。JSON 流式输出数组。成功报告包含证据、评级及证书信任状态，失败报告通过 `error.kind` 表达具体阶段。启用 `--fail-on-vulnerable` 时，任一目标缺少混合协商证据即退出 1，包括探测失败。无目标、输入错误及命令运行错误退出 2。
 
+## 网关
+
+`HybridServer::for_ingress` 组装服务端认证的 `IngressTls`。入站接受混合优先或混合强制策略，返回包含实际协商状态的 `IngressConnection`。优先模式允许经典回退。强制模式只允许 TLS 1.3 与 X25519MLKEM768。要求双向认证的隧道使用独立的 `AuthorizedHybridStream` 契约。
+
+网关当前转发 HTTP/1.1，启动时加载证书并解析一个固定上游 origin。入站 TLS 和上游传输分别配置和记录。HTTP 上游使用明文 TCP。HTTPS 上游用独立的经典 TLS 配置验证证书和主机名。结构化事件使用 `link=ingress` 或 `link=upstream` 标识链路，并记录各自实际协商的 TLS 参数及耗时。HTTP 响应前的上游故障映射为 502，超时映射为 504。
+
+请求与响应的数据帧按背压流式转发，移除逐跳头和 trailer。网关重建来源 IP、入站协议和混合组标记。当前每个 HTTP 请求短用一条上游连接。入站监听在活动连接达到上限时停收，计数包含正在握手的连接。入站连接复用启动期的 `Arc<Gate>`。读写空闲阈值、HTTP 头部期限和握手期限独立于停机排空期限。关闭时先停止监听，取消未完成握手，并在排空限时内完成在途 HTTP 请求，超时后终止剩余连接。HTTP/2、多路由和 SNI 选证书属于后续能力。
+
 ## 授权连接与资源
 
 `HybridClient` 和 `HybridServer` 持有私有配置，强制混合协商。客户端校验服务端身份并在收到请求时提交客户端证书。服务端强制校验客户端身份。只有完成对应角色的对端验证且协商出 TLS 1.3 与 X25519MLKEM768，端点才返回持有该连接的 `AuthorizedHybridStream<IO>`。远端对本端身份的验收由远端角色执行。
@@ -65,7 +73,7 @@ aizen scan www.example.com --policy hybrid-required --fail-on-vulnerable
 
 ## 验证
 
-Core 测试使用内存双工流和本地测试证书，覆盖实际混合协商、经典回退、强制混合拒绝、证书证据及授权流的构造边界。扫描和 CLI 集成测试使用回环端点，覆盖证书模式、超时、拒绝连接、并发上限、文件输入、JSON 与退出码。工作区使用 `Cargo.lock` 固定解析后的依赖版本。
+Core 测试使用内存双工流和本地测试证书，覆盖实际混合协商、经典回退、强制混合拒绝、证书证据及授权流的构造边界。网关测试覆盖实际混合协商、独立 HTTP / HTTPS 上游、强制策略拒绝、连接上限和排空。扫描和 CLI 集成测试使用回环端点，覆盖证书模式、超时、拒绝连接、并发上限、文件输入、JSON 与退出码。工作区使用 `Cargo.lock` 固定解析后的依赖版本。
 
 ```sh
 RUSTFLAGS="-D warnings" cargo test --workspace

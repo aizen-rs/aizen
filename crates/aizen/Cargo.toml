@@ -10,16 +10,20 @@ keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
+aizen-core = { path = "../aizen-core" }
+aizen-gate = { path = "../aizen-gate" }
+hyper.workspace = true
+rustls-pki-types.workspace = true
+tracing-subscriber.workspace = true
 aizen-scan = { path = "../aizen-scan" }
 clap.workspace = true
 futures-util.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "signal", "net"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]
-aizen-core = { path = "../aizen-core" }
 rcgen.workspace = true
 tokio = { workspace = true, features = ["net", "time"] }
 tokio-rustls.workspace = true

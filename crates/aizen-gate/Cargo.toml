@@ -2,7 +2,7 @@
 name = "aizen-gate"
 version = "0.0.0"
 edition = "2021"
-description = "Reserved for Aizen — Post-Quantum Cryptography (PQC) security infrastructure in Rust."
+description = "Bounded hybrid TLS termination and HTTP reverse proxy for Aizen"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aizen-rs/aizen"
 homepage = "https://aizen-rs.dev"
@@ -10,3 +10,18 @@ keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
+aizen-core = { path = "../aizen-core" }
+rustls.workspace = true
+rustls-pki-types.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros"] }
+tokio-rustls.workspace = true
+tokio-io-timeout.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+rcgen.workspace = true
+tokio = { workspace = true, features = ["io-util"] }

@@ -48,12 +48,23 @@ A successful hybrid scan can produce the following fields in its JSON report (ab
 
 TLS values in JSON are wire identifiers. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--insecure` to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
 
+## Gateway quickstart
+
+```sh
+RUST_LOG=aizen_gate=debug ./target/release/aizen gate \
+  --listen 127.0.0.1:8443 \
+  --cert server-chain.pem --key server-key.pem \
+  --upstream http://127.0.0.1:8080 --policy hybrid-required
+```
+
+The gateway serves HTTP/1.1 over TLS and streams to one upstream origin. Use an `https://` origin for verified classical TLS to the upstream and `--upstream-ca` to add a private CA. With the default `hybrid-preferred` policy, client connections can fall back to classical TLS. Ingress and upstream TLS events are logged separately.
+
 ## Roadmap
 
 | Tool | Capability |
 | --- | --- |
 | `scan` | Inspect actual TLS negotiation and certificate evidence across many targets. |
-| `gate` | Terminate hybrid-capable TLS in front of existing HTTP and HTTPS services. |
+| `gate` | Terminate hybrid-capable TLS for HTTP/1.1 services. HTTP/2 and multiple routes are planned. |
 | `tunnel` | Planned point-to-point transport with mandatory hybrid TLS and mutual authentication. |
 
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the library and TLS contracts. Aizen is available under MIT or Apache-2.0.

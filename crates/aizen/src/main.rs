@@ -1,3 +1,5 @@
+mod gate;
+
 use std::{
     cell::Cell,
     error::Error,
@@ -28,6 +30,8 @@ struct Cli {
 enum Command {
     /// Probe TLS negotiation and certificate evidence.
     Scan(ScanArgs),
+    /// Terminate hybrid-capable TLS and forward HTTP requests upstream.
+    Gate(gate::GateArgs),
 }
 
 #[derive(Args)]
@@ -85,8 +89,7 @@ enum Format {
 }
 
 fn main() -> ExitCode {
-    let Command::Scan(args) = Cli::parse().command;
-    match run(args) {
+    match run(Cli::parse().command) {
         Ok(code) => code,
         Err(error) => {
             eprintln!("aizen: {error}");
@@ -95,11 +98,16 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
+fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(scan(args));
+    let result = runtime.block_on(async {
+        match command {
+            Command::Scan(args) => scan(args).await,
+            Command::Gate(args) => gate::run(args).await.map(|()| ExitCode::SUCCESS),
+        }
+    });
     // A system DNS lookup can outlive the deadline of its probe.
     runtime.shutdown_background();
     result
@@ -148,7 +156,7 @@ async fn scan(args: ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     let roots = if args.insecure {
         RootCertStore::empty()
     } else {
-        webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+        public_roots()
     };
     let scanner = Scanner::new(
         ScanOptions {
@@ -224,4 +232,8 @@ fn write_row(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
             writeln!(out, "{target}\t{ip}\t-\t-\t-\t-\t-\t{error}")
         }
     }
+}
+
+fn public_roots() -> RootCertStore {
+    webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
 }

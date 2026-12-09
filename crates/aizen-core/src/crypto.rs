@@ -1,6 +1,9 @@
 //! Reusable AWS-LC TLS configurations and evidence from completed handshakes.
 
+mod ingress;
 mod probe;
+
+pub use ingress::{IngressConnection, IngressPolicy, IngressTls};
 
 pub use probe::{ProbeTls, ProbeVerification};
 

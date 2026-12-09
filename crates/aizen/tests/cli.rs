@@ -94,3 +94,23 @@ async fn cli_strict_default_fails_closed_when_ci_requires_evidence() {
     let table = String::from_utf8(output.stdout).unwrap();
     assert!(table.contains("certificate verification failed"), "{table}");
 }
+
+#[tokio::test]
+async fn gate_cli_exposes_policy_and_resource_controls() {
+    let output = run(vec!["gate".into(), "--help".into()]).await;
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for option in [
+        "--upstream",
+        "--cert",
+        "--key",
+        "--upstream-ca",
+        "hybrid-required",
+        "--max-connections",
+        "--read-timeout",
+        "--write-timeout",
+        "--shutdown-timeout",
+    ] {
+        assert!(help.contains(option), "missing {option}: {help}");
+    }
+}
