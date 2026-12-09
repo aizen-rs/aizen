@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aizen"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aizen-core",
  "aizen-gate",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "aizen-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "aizen-gate"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aizen-core",
  "http-body-util",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "aizen-scan"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aizen-core",
  "futures-util",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "aizen-tunnel"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "aizen-core",
  "rcgen",

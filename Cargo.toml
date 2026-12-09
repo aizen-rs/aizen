@@ -8,6 +8,9 @@ members = [
     "crates/aizen-tunnel",
 ]
 
+[workspace.package]
+version = "0.1.0"
+
 [workspace.dependencies]
 tokio = "1"
 rustls = { version = "0.23.41", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }

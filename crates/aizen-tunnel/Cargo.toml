@@ -1,6 +1,6 @@
 [package]
 name = "aizen-tunnel"
-version = "0.0.0"
+version.workspace = true
 edition = "2021"
 description = "Mutually authenticated post-quantum TCP tunnels for Aizen"
 license = "MIT OR Apache-2.0"
@@ -10,7 +10,7 @@ keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
-aizen-core = { path = "../aizen-core" }
+aizen-core = { path = "../aizen-core", version = "0.1.0" }
 rustls-pki-types.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }

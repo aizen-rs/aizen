@@ -1,6 +1,6 @@
 [package]
 name = "aizen"
-version = "0.0.0"
+version.workspace = true
 edition = "2021"
 description = "Aizen command-line tools for post-quantum TLS"
 license = "MIT OR Apache-2.0"
@@ -11,13 +11,13 @@ categories = ["cryptography", "network-programming"]
 
 [dependencies]
 time.workspace = true
-aizen-core = { path = "../aizen-core" }
-aizen-gate = { path = "../aizen-gate" }
-aizen-tunnel = { path = "../aizen-tunnel" }
+aizen-core = { path = "../aizen-core", version = "0.1.0" }
+aizen-gate = { path = "../aizen-gate", version = "0.1.0" }
+aizen-tunnel = { path = "../aizen-tunnel", version = "0.1.0" }
 hyper.workspace = true
 rustls-pki-types.workspace = true
 tracing-subscriber.workspace = true
-aizen-scan = { path = "../aizen-scan" }
+aizen-scan = { path = "../aizen-scan", version = "0.1.0" }
 clap.workspace = true
 futures-util.workspace = true
 rustls.workspace = true
