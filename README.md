@@ -24,6 +24,7 @@ flowchart LR
 cargo build --release --locked -p aizen
 ./target/release/aizen scan your-service.example --timeout 5
 ./target/release/aizen scan --file targets.txt --concurrency 16 --format json
+./target/release/aizen scan internal.example:8443 --ca-cert private-root.pem --fail-on-vulnerable
 ```
 
 A successful hybrid scan can produce the following fields in its JSON report (abridged):
@@ -49,7 +50,7 @@ A successful hybrid scan can produce the following fields in its JSON report (ab
 ]
 ```
 
-JSON includes both TLS wire identifiers and readable names. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--ca-cert private-root.pem` to verify a privately issued certificate. Use `--insecure` to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
+JSON includes both TLS wire identifiers and readable names. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--ca-cert private-root.pem` to verify a privately issued certificate. Use `--insecure` separately to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
 
 ## Gateway quickstart
 
@@ -61,6 +62,14 @@ RUST_LOG=aizen_gate=debug ./target/release/aizen gate \
 ```
 
 The gateway serves HTTP/1.1 over TLS and streams to one upstream origin. Use an `https://` origin for verified classical TLS to the upstream and `--upstream-ca` to add a private CA. With the default `hybrid-preferred` policy, client connections can fall back to classical TLS. Ingress and upstream TLS events are logged separately.
+
+```sh
+./target/release/aizen gate \
+  --listen 127.0.0.1:8443 --cert server-chain.pem --key server-key.pem \
+  --upstream https://backend.example:8443 --upstream-ca backend-root.pem \
+  --max-connections 128 --handshake-timeout 5 --read-timeout 30 \
+  --write-timeout 30 --shutdown-timeout 15
+```
 
 ## Tunnel quickstart
 
@@ -90,4 +99,6 @@ Point the application at `127.0.0.1:7000`. The segment between the two Aizen pro
 | `gate` | Terminate hybrid-capable TLS for HTTP/1.1 services. HTTP/2 and multiple routes are planned. |
 | `tunnel` | Fixed-route user-space TCP forwarding over mutually authenticated hybrid TLS. |
 
-See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the library and TLS contracts. Aizen is available under MIT or Apache-2.0.
+Run `aizen scan --help`, `aizen gate --help`, or `aizen tunnel client --help` and `aizen tunnel server --help` for command options and defaults.
+
+Aizen is available under MIT or Apache-2.0.
