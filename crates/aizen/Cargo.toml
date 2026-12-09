@@ -2,7 +2,7 @@
 name = "aizen"
 version = "0.0.0"
 edition = "2021"
-description = "Reserved for Aizen — Post-Quantum Cryptography (PQC) security infrastructure in Rust."
+description = "Aizen command-line tools for post-quantum TLS"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aizen-rs/aizen"
 homepage = "https://aizen-rs.dev"
@@ -10,3 +10,16 @@ keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
+aizen-scan = { path = "../aizen-scan" }
+clap.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt"] }
+webpki-roots.workspace = true
+
+[dev-dependencies]
+aizen-core = { path = "../aizen-core" }
+rcgen.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+tokio-rustls.workspace = true

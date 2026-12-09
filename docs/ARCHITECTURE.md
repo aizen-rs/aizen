@@ -12,7 +12,7 @@ Aizen 是可嵌入 Rust 应用的后量子 TLS 工具套件，覆盖端点评估
 | `aizen-tunnel` | 双向认证、强制混合密钥交换与转发 |
 | `aizen` | CLI 参数、运行编排、报告渲染与退出码 |
 
-各功能 crate 依赖 `aizen-core`。CLI 负责组装与调度。本阶段已经实现 core，功能 crate 的职责描述用于后续实现。
+CLI 通过 `aizen-scan` 运行巡检。Core 提供共享安全契约。网关与隧道的职责用于后续实现。
 
 ## TLS 配置
 
@@ -41,7 +41,19 @@ impl RiskPolicy {
 - `HandshakeEvidence` 包含已协商的 TLS 版本、可选的密钥交换组、密码套件及对端提供的证书链摘要。协议、组和密码套件以 TLS 编号序列化。证书摘要包含公钥算法 OID、可识别时的密钥长度、可指明时的曲线 OID 和 Unix 秒有效期。这份报告反映调用方提供的连接，其证书验证语义来自该连接的 TLS 配置。
 - `RiskAssessment` 表达此次连接的密钥交换等级。TLS 1.3 的 X25519MLKEM768 为 `Hybrid`，已识别的经典组为 `Classical`，TLS 1.2 或更早为 `Legacy`，其他组合为 `Indeterminate`。经典握手结果仅反映本次协商。客户端兼容性和服务端的其他候选组需要另外取证。
 
-扫描计划以相同的 `Result<HandshakeEvidence, ProbeError>` 贯穿 DNS、TCP、TLS 和证据采集。应用层可以保留原始证据，再按独立策略评级。在途任务与结果缓冲应具备明确上限。
+`ProbeTls::inspect` 在扫描专用入口完成 TLS 握手并返回证据。默认严格验证证书链、名称和有效期。显式启用 `--insecure` 时，握手签名仍由 AWS-LC 验证，报告标记 `certificate_trust: unverified`。混合组的结果描述与应答方的协商。应答方身份是否验证由证书状态单独表达。
+
+## 扫描与 CLI
+
+`Scanner::scan` 产出单目标报告。`Scanner::scan_many` 消费目标流，按配置限制同时运行的探测数，并按完成顺序产出报告。DNS、TCP 连接和 TLS 握手各有独立的超时。TCP 候选地址在同一阶段预算内依次尝试，报告记录成功或最后尝试的 IP。系统 DNS 调用在实际结束前一直持有并发许可。
+
+```sh
+aizen scan www.example.com:443 --format json
+aizen scan --file targets.txt --insecure --timeout 5 --concurrency 16
+aizen scan www.example.com --policy hybrid-required --fail-on-vulnerable
+```
+
+目标文件每行一个地址，支持空行和以 `#` 开头的注释。CLI 默认使用 WebPKI 公共根，库调用方可以传入自己的信任根。JSON 流式输出数组。成功报告包含证据、评级及证书信任状态，失败报告通过 `error.kind` 表达具体阶段。启用 `--fail-on-vulnerable` 时，任一目标缺少混合协商证据即退出 1，包括探测失败。无目标、输入错误及命令运行错误退出 2。
 
 ## 授权连接与资源
 
@@ -53,9 +65,9 @@ impl RiskPolicy {
 
 ## 验证
 
-Core 测试使用内存双工流和本地测试证书，覆盖实际混合协商、经典回退、强制混合拒绝、证书证据及授权流的构造边界。工作区使用 `Cargo.lock` 固定解析后的依赖版本。
+Core 测试使用内存双工流和本地测试证书，覆盖实际混合协商、经典回退、强制混合拒绝、证书证据及授权流的构造边界。扫描和 CLI 集成测试使用回环端点，覆盖证书模式、超时、拒绝连接、并发上限、文件输入、JSON 与退出码。工作区使用 `Cargo.lock` 固定解析后的依赖版本。
 
 ```sh
-RUSTFLAGS="-D warnings" cargo test -p aizen-core
+RUSTFLAGS="-D warnings" cargo test --workspace
 RUSTFLAGS="-D warnings" cargo check --workspace
 ```

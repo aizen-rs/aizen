@@ -16,7 +16,10 @@ pub enum ConfigError {
 /// Failure to obtain or authorize handshake evidence.
 #[derive(Debug, Clone, Error, Serialize)]
 #[non_exhaustive]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum ProbeError {
+    #[error("DNS resolution timed out")]
+    DnsTimeout,
     #[error("DNS resolution failed: {0}")]
     DnsResolution(String),
     #[error("TCP connection timed out")]

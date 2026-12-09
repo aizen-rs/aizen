@@ -18,3 +18,7 @@ serde = { version = "1", features = ["derive"] }
 tracing = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 tokio-rustls = { version = "0.26", default-features = false }
+futures-util = "0.3"
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+webpki-roots = "1"

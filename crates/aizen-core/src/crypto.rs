@@ -1,5 +1,9 @@
 //! Reusable AWS-LC TLS configurations and evidence from completed handshakes.
 
+mod probe;
+
+pub use probe::{ProbeTls, ProbeVerification};
+
 use std::{fmt, sync::Arc};
 
 use rustls::{
