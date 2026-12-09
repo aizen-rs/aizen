@@ -1,0 +1,65 @@
+//! Structured configuration and probe failures.
+
+use serde::Serialize;
+use thiserror::Error;
+
+/// Failure to build a TLS configuration with the supplied trust or identity.
+#[derive(Debug, Clone, Error, Serialize)]
+#[non_exhaustive]
+pub enum ConfigError {
+    #[error("TLS configuration failed: {0}")]
+    Tls(String),
+    #[error("client certificate verifier configuration failed: {0}")]
+    ClientVerifier(String),
+}
+
+/// Failure to obtain or authorize handshake evidence.
+#[derive(Debug, Clone, Error, Serialize)]
+#[non_exhaustive]
+pub enum ProbeError {
+    #[error("DNS resolution failed: {0}")]
+    DnsResolution(String),
+    #[error("TCP connection timed out")]
+    TcpTimeout,
+    #[error("TCP connection refused")]
+    TcpRefused,
+    #[error("TCP connection failed: {0}")]
+    TcpConnection(String),
+    #[error("TLS handshake timed out")]
+    TlsTimeout,
+    #[error("TLS handshake failed: {0}")]
+    TlsHandshake(String),
+    #[error("peer certificate verification failed: {0}")]
+    CertificateVerification(String),
+    #[error("certificate {index} in the peer chain could not be parsed")]
+    CertificateEvidence { index: usize },
+    #[error("TLS handshake evidence is unavailable")]
+    IncompleteHandshake,
+    #[error("negotiated connection violates policy: {0}")]
+    PolicyViolation(crate::policy::PolicyViolation),
+}
+
+impl ProbeError {
+    /// Classify an error returned while connecting a TCP socket.
+    pub fn from_tcp_io(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::TimedOut => Self::TcpTimeout,
+            std::io::ErrorKind::ConnectionRefused => Self::TcpRefused,
+            _ => Self::TcpConnection(error.to_string()),
+        }
+    }
+
+    /// Classify the local TLS failure reported by tokio-rustls.
+    pub fn from_tls_io(error: std::io::Error) -> Self {
+        match error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<rustls::Error>())
+        {
+            Some(rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented) => {
+                Self::CertificateVerification(error.to_string())
+            }
+            _ if error.kind() == std::io::ErrorKind::TimedOut => Self::TlsTimeout,
+            _ => Self::TlsHandshake(error.to_string()),
+        }
+    }
+}

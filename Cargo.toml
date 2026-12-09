@@ -7,3 +7,14 @@ members = [
     "crates/aizen-gate",
     "crates/aizen-tunnel",
 ]
+
+[workspace.dependencies]
+tokio = "1"
+rustls = { version = "0.23.41", default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
+rustls-pki-types = "1"
+x509-parser = "0.18"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false }
