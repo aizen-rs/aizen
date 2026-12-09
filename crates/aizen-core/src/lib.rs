@@ -2,6 +2,7 @@
 
 pub mod crypto;
 pub mod error;
+pub mod net;
 pub mod policy;
 
 #[cfg(test)]

@@ -123,6 +123,12 @@ async fn scans_concurrently_and_serializes_evidence_and_failure() {
         successful["evidence"]["named_group"],
         u16::from(NamedGroup::X25519MLKEM768)
     );
+    assert_eq!(successful["evidence"]["named_group_name"], "X25519MLKEM768");
+    assert_eq!(successful["evidence"]["protocol_version_name"], "TLS 1.3");
+    assert!(successful["evidence"]["cipher_suite_name"]
+        .as_str()
+        .unwrap()
+        .starts_with("TLS13_"));
     assert_eq!(successful["ip"], "127.0.0.1");
 }
 

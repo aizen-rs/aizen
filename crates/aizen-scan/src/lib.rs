@@ -174,29 +174,66 @@ impl Scanner {
         let addresses = timeout(limit, self.resolver.resolve(target))
             .await
             .map_err(|_| ProbeError::DnsTimeout)??;
-        let socket = timeout(limit, connect(addresses, ip))
-            .await
-            .map_err(|_| ProbeError::TcpTimeout)??;
+        let socket = connect_candidates(addresses, limit, ip, TcpStream::connect).await?;
         timeout(limit, self.tls.inspect(target.server_name(), socket))
             .await
             .map_err(|_| ProbeError::TlsTimeout)?
     }
 }
 
-async fn connect(
-    addresses: impl Iterator<Item = SocketAddr>,
+async fn connect_candidates<T, F>(
+    mut addresses: impl ExactSizeIterator<Item = SocketAddr>,
+    limit: Duration,
     ip: &mut Option<IpAddr>,
-) -> Result<TcpStream, ProbeError> {
-    let mut last_error = None;
-    for address in addresses {
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> Result<T, ProbeError>
+where
+    F: std::future::Future<Output = std::io::Result<T>>,
+{
+    let start = tokio::time::Instant::now();
+    let mut last_error = ProbeError::DnsResolution("no addresses returned".into());
+    while let Some(address) = addresses.next() {
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(ProbeError::TcpTimeout);
+        }
+        let count = u32::try_from(addresses.len().saturating_add(1)).unwrap_or(u32::MAX);
         *ip = Some(address.ip());
-        match TcpStream::connect(address).await {
-            Ok(socket) => return Ok(socket),
-            Err(error) => last_error = Some(error),
+        match timeout(remaining / count, connect(address)).await {
+            Ok(Ok(socket)) => return Ok(socket),
+            Ok(Err(error)) => last_error = ProbeError::from_tcp_io(error),
+            Err(_) => last_error = ProbeError::TcpTimeout,
         }
     }
-    Err(last_error.map_or_else(
-        || ProbeError::DnsResolution("no addresses returned".into()),
-        ProbeError::from_tcp_io,
-    ))
+    Err(last_error)
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_ipv6_leaves_time_for_ipv4() {
+        let v6: SocketAddr = "[::1]:443".parse().unwrap();
+        let v4: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let mut attempted = None;
+        let start = tokio::time::Instant::now();
+        let connected = connect_candidates(
+            [v6, v4].into_iter(),
+            Duration::from_secs(4),
+            &mut attempted,
+            |address| async move {
+                if address.is_ipv6() {
+                    std::future::pending().await
+                } else {
+                    Ok(address)
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(connected, v4);
+        assert_eq!(attempted, Some(v4.ip()));
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
 }

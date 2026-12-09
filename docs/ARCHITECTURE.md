@@ -12,7 +12,7 @@ Aizen 是可嵌入 Rust 应用的后量子 TLS 工具套件，覆盖端点评估
 | `aizen-tunnel` | 双向认证、强制混合密钥交换与转发 |
 | `aizen` | CLI 参数、运行编排、报告渲染与退出码 |
 
-CLI 通过 `aizen-scan` 运行巡检。Core 提供共享安全契约。CLI 通过 `aizen-gate` 启动网关。隧道职责用于后续实现。
+CLI 通过 `aizen-scan` 运行巡检。Core 提供共享安全契约。CLI 通过 `aizen-gate` 启动网关。CLI 也可启动 `aizen-tunnel` 的客户端或服务端。
 
 ## TLS 配置
 
@@ -38,14 +38,14 @@ impl RiskPolicy {
 ```
 
 - `ProbeError` 表达 DNS 失败、TCP 超时或拒绝、TLS 超时或握手失败、本地证书验证失败、证据提取失败及可确认的本地策略违反。对端的通用 TLS alert 保留为握手错误。
-- `HandshakeEvidence` 包含已协商的 TLS 版本、可选的密钥交换组、密码套件及对端提供的证书链摘要。协议、组和密码套件以 TLS 编号序列化。证书摘要包含公钥算法 OID、可识别时的密钥长度、可指明时的曲线 OID 和 Unix 秒有效期。这份报告反映调用方提供的连接，其证书验证语义来自该连接的 TLS 配置。
+- `HandshakeEvidence` 包含已协商的 TLS 版本、可选的密钥交换组、密码套件及对端提供的证书链摘要。协议、组和密码套件同时序列化 TLS 编号与可读名称。证书摘要包含公钥算法 OID、可识别时的密钥长度、可指明时的曲线 OID 和 Unix 秒有效期。这份报告反映调用方提供的连接，其证书验证语义来自该连接的 TLS 配置。
 - `RiskAssessment` 表达此次连接的密钥交换等级。TLS 1.3 的 X25519MLKEM768 为 `Hybrid`，已识别的经典组为 `Classical`，TLS 1.2 或更早为 `Legacy`，其他组合为 `Indeterminate`。经典握手结果仅反映本次协商。客户端兼容性和服务端的其他候选组需要另外取证。
 
 `ProbeTls::inspect` 在扫描专用入口完成 TLS 握手并返回证据。默认严格验证证书链、名称和有效期。显式启用 `--insecure` 时，握手签名仍由 AWS-LC 验证，报告标记 `certificate_trust: unverified`。混合组的结果描述与应答方的协商。应答方身份是否验证由证书状态单独表达。
 
 ## 扫描与 CLI
 
-`Scanner::scan` 产出单目标报告。`Scanner::scan_many` 消费目标流，按配置限制同时运行的探测数，并按完成顺序产出报告。DNS、TCP 连接和 TLS 握手各有独立的超时。TCP 候选地址在同一阶段预算内依次尝试，报告记录成功或最后尝试的 IP。系统 DNS 调用在实际结束前一直持有并发许可。
+`Scanner::scan` 产出单目标报告。`Scanner::scan_many` 消费目标流，按配置限制同时运行的探测数，并按完成顺序产出报告。DNS、TCP 连接和 TLS 握手各有独立的超时。TCP 候选地址依次尝试，未用完的阶段预算在剩余候选间重新均分，报告记录成功或最后尝试的 IP。系统 DNS 调用在实际结束前一直持有并发许可。
 
 ```sh
 aizen scan www.example.com:443 --format json
@@ -53,7 +53,7 @@ aizen scan --file targets.txt --insecure --timeout 5 --concurrency 16
 aizen scan www.example.com --policy hybrid-required --fail-on-vulnerable
 ```
 
-目标文件每行一个地址，支持空行和以 `#` 开头的注释。CLI 默认使用 WebPKI 公共根，库调用方可以传入自己的信任根。JSON 流式输出数组。成功报告包含证据、评级及证书信任状态，失败报告通过 `error.kind` 表达具体阶段。启用 `--fail-on-vulnerable` 时，任一目标缺少混合协商证据即退出 1，包括探测失败。无目标、输入错误及命令运行错误退出 2。
+目标文件每行一个地址，支持空行和以 `#` 开头的注释。CLI 默认使用 WebPKI 公共根，可用 `--ca-cert` 追加私有 CA。库调用方可以传入自己的信任根。JSON 流式输出数组。成功报告包含证据、评级及证书信任状态，失败报告通过 `error.kind` 表达具体阶段。启用 `--fail-on-vulnerable` 时，任一目标缺少混合协商证据即退出 1，包括探测失败。无目标、输入错误及命令运行错误退出 2。
 
 ## 网关
 
@@ -67,9 +67,17 @@ aizen scan www.example.com --policy hybrid-required --fail-on-vulnerable
 
 `HybridClient` 和 `HybridServer` 持有私有配置，强制混合协商。客户端校验服务端身份并在收到请求时提交客户端证书。服务端强制校验客户端身份。只有完成对应角色的对端验证且协商出 TLS 1.3 与 X25519MLKEM768，端点才返回持有该连接的 `AuthorizedHybridStream<IO>`。远端对本端身份的验收由远端角色执行。
 
-令牌字段私有，消费令牌才释放对应的 TLS 流。令牌及端点提供脱敏的 `Debug`。证据、评级、错误可克隆和序列化。后续隧道的转发入口应消费授权流。网关可依据部署场景使用允许经典回退的配置，并独立选择上游 TLS 策略。
+令牌字段私有，消费令牌才释放对应的 TLS 流。令牌及端点提供脱敏的 `Debug`。证据、评级、错误可克隆和序列化。隧道的双向转发入口消费授权流。网关可依据部署场景使用允许经典回退的配置，并独立选择上游 TLS 策略。
 
 配置在连接建立前组装和复用。证书解析、报告分配和诊断日志位于证据采集路径。授权检查只读取已有 TLS 状态并移动流的所有权。
+
+## 点对点隧道
+
+客户端监听本地应用的 TCP 连接，并使用 `HybridClient` 连接固定隧道服务端。服务端使用 `HybridServer` 校验客户端证书，只在授权后连接固定 TCP 目标。两端各自显式加载对端 CA，TLS 段要求 TLS 1.3、X25519MLKEM768 和双向证书认证。两侧的本地应用 TCP 段保持原始协议。
+
+服务端完成认证并连接目标后，对授权 TLS 流写入版本化就绪标记。客户端等待该标记，以确保服务端已进入已授权转发状态。标记在 TLS 段内消费。转发函数只接收 `AuthorizedHybridStream`，通过 Tokio `copy_bidirectional` 传输两侧字节并传递半关闭。任一方向有字节进度都会刷新整条连接的空闲期限。
+
+网关与隧道共用 core 的有界监听器。隧道连接数包含建立阶段和转发阶段，接受和外连的 TCP 套接字均启用 NODELAY。关闭时停止接收并取消建立中的连接，已授权且完成就绪协商的流可在排空时间内结束。
 
 ## 验证
 

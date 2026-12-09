@@ -16,7 +16,7 @@ x509-parser.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 tracing.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 
 [dev-dependencies]

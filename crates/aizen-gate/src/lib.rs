@@ -12,7 +12,11 @@ use std::{
     time::Duration,
 };
 
-use aizen_core::{crypto::IngressTls, error::ConfigError};
+use aizen_core::{
+    crypto::IngressTls,
+    error::ConfigError,
+    net::{serve_bounded, ConnectionDrain},
+};
 use hyper::{header::HeaderValue, server::conn::http1, service::service_fn, Uri};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::{NamedGroup, RootCertStore};
@@ -20,8 +24,6 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::watch,
-    task::JoinSet,
     time::timeout,
 };
 use tokio_io_timeout::TimeoutStream;
@@ -97,58 +99,30 @@ impl Gate {
         listener: TcpListener,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), GateError> {
+        let limits = self.limits;
         let gate = Arc::new(self);
-        let (drain, _) = watch::channel(false);
-        let mut connections = JoinSet::new();
-        tokio::pin!(shutdown);
-        let result = loop {
-            tokio::select! {
-                biased;
-                () = &mut shutdown => break Ok(()),
-                Some(result) = connections.join_next(), if !connections.is_empty() => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "gateway connection task failed");
-                    }
-                }
-                accepted = listener.accept(), if connections.len() < gate.limits.max_connections.get() => {
-                    match accepted {
-                        Ok((socket, peer)) => {
-                            connections.spawn(Arc::clone(&gate).connection(socket, peer, drain.subscribe()));
-                        }
-                        Err(error) if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted) => continue,
-                        Err(error) => break Err(GateError::Accept(error)),
-                    }
-                }
-            }
-        };
-        drop(listener);
-        drain.send_replace(true);
-        if timeout(gate.limits.shutdown_timeout, async {
-            while connections.join_next().await.is_some() {}
-        })
+        serve_bounded(
+            listener,
+            limits.max_connections,
+            limits.shutdown_timeout,
+            shutdown,
+            move |socket, peer, drain| Arc::clone(&gate).connection(socket, peer, drain),
+        )
         .await
-        .is_err()
-        {
-            tracing::warn!(
-                remaining_connections = connections.len(),
-                "gateway drain deadline reached"
-            );
-            connections.shutdown().await;
-        }
-        result
+        .map_err(GateError::Accept)
     }
 
     async fn connection(
         self: Arc<Self>,
         socket: TcpStream,
         peer: SocketAddr,
-        mut drain: watch::Receiver<bool>,
+        mut drain: ConnectionDrain,
     ) {
         let _ = socket.set_nodelay(true);
         let started = tokio::time::Instant::now();
         let tls = tokio::select! {
             biased;
-            _ = drain.changed() => return,
+            _ = drain.started() => return,
             result = timeout(self.limits.handshake_timeout, self.ingress.accept(socket)) => match result {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(error)) => {
@@ -187,7 +161,7 @@ impl Gate {
         tokio::pin!(connection);
         let result = tokio::select! {
             result = &mut connection => result,
-            _ = drain.changed() => {
+            _ = drain.started() => {
                 connection.as_mut().graceful_shutdown();
                 connection.await
             }

@@ -8,7 +8,7 @@ Aizen is Rust infrastructure for deploying and measuring post-quantum TLS on exi
 flowchart LR
     CLI[aizen CLI] --> Scan[scan]
     CLI --> Gate[gate]
-    CLI --> Tunnel[tunnel · planned]
+    CLI --> Tunnel[tunnel]
     Scan --> Core[aizen-core · TLS policy and evidence]
     Gate --> Core
     Tunnel --> Core
@@ -36,8 +36,11 @@ A successful hybrid scan can produce the following fields in its JSON report (ab
     "status": "success",
     "evidence": {
       "protocol_version": 772,
+      "protocol_version_name": "TLS 1.3",
       "named_group": 4588,
-      "cipher_suite": 4866
+      "named_group_name": "X25519MLKEM768",
+      "cipher_suite": 4866,
+      "cipher_suite_name": "TLS13_AES_256_GCM_SHA384"
     },
     "risk": "hybrid",
     "hybrid_protected": true,
@@ -46,7 +49,7 @@ A successful hybrid scan can produce the following fields in its JSON report (ab
 ]
 ```
 
-TLS values in JSON are wire identifiers. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--insecure` to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
+JSON includes both TLS wire identifiers and readable names. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--ca-cert private-root.pem` to verify a privately issued certificate. Use `--insecure` to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
 
 ## Gateway quickstart
 
@@ -59,12 +62,32 @@ RUST_LOG=aizen_gate=debug ./target/release/aizen gate \
 
 The gateway serves HTTP/1.1 over TLS and streams to one upstream origin. Use an `https://` origin for verified classical TLS to the upstream and `--upstream-ca` to add a private CA. With the default `hybrid-preferred` policy, client connections can fall back to classical TLS. Ingress and upstream TLS events are logged separately.
 
+## Tunnel quickstart
+
+Run the server next to the TCP target. Its trust bundle authenticates tunnel clients.
+
+```sh
+./target/release/aizen tunnel server \
+  --listen 0.0.0.0:9443 --target 127.0.0.1:5432 \
+  --cert server-chain.pem --key server-key.pem --ca-cert client-ca.pem
+```
+
+Run the client next to the application. Its trust bundle authenticates the server. The server certificate must cover the hostname in `--remote` or the name supplied with `--server-name`.
+
+```sh
+./target/release/aizen tunnel client \
+  --listen 127.0.0.1:7000 --remote tunnel.example.com:9443 \
+  --cert client-chain.pem --key client-key.pem --ca-cert server-ca.pem
+```
+
+Point the application at `127.0.0.1:7000`. The segment between the two Aizen processes requires TLS 1.3, mutual certificate authentication, and `X25519MLKEM768`. The local listener and server-to-target TCP segments carry application bytes as-is. This runs in user space with ordinary TCP sockets. Both modes accept `--max-connections`, `--connect-timeout`, `--idle-timeout`, and `--shutdown-timeout`.
+
 ## Roadmap
 
 | Tool | Capability |
 | --- | --- |
 | `scan` | Inspect actual TLS negotiation and certificate evidence across many targets. |
 | `gate` | Terminate hybrid-capable TLS for HTTP/1.1 services. HTTP/2 and multiple routes are planned. |
-| `tunnel` | Planned point-to-point transport with mandatory hybrid TLS and mutual authentication. |
+| `tunnel` | Fixed-route user-space TCP forwarding over mutually authenticated hybrid TLS. |
 
 See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for the library and TLS contracts. Aizen is available under MIT or Apache-2.0.

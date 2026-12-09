@@ -17,7 +17,7 @@ use rustls::{
     ServerConfig, SupportedProtocolVersion,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use serde::Serialize;
+use serde::{ser::SerializeStruct, Serialize, Serializer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use x509_parser::{parse_x509_certificate, public_key::PublicKey};
@@ -130,6 +130,18 @@ pub struct CertificateEvidence {
 }
 
 impl CertificateEvidence {
+    /// A familiar label for common public-key algorithms, or the original OID.
+    pub fn public_key_algorithm(&self) -> &str {
+        match self.public_key_algorithm_oid.as_str() {
+            "1.2.840.113549.1.1.1" => "RSA",
+            "1.2.840.113549.1.1.10" => "RSA-PSS",
+            "1.2.840.10045.2.1" => "EC",
+            "1.3.101.112" => "Ed25519",
+            "1.3.101.113" => "Ed448",
+            oid => oid,
+        }
+    }
+
     fn parse(der: &CertificateDer<'_>, index: usize) -> Result<Self, ProbeError> {
         let (remaining, certificate) = parse_x509_certificate(der.as_ref())
             .map_err(|_| ProbeError::CertificateEvidence { index })?;
@@ -177,7 +189,7 @@ impl CertificateEvidence {
 
 /// Observed TLS values and the presented certificate chain in peer order.
 /// This report carries no authorization to use the underlying connection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeEvidence {
     protocol_version: u16,
     named_group: Option<u16>,
@@ -185,7 +197,36 @@ pub struct HandshakeEvidence {
     peer_certificates: Vec<CertificateEvidence>,
 }
 
+impl Serialize for HandshakeEvidence {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut evidence = serializer.serialize_struct("HandshakeEvidence", 7)?;
+        evidence.serialize_field("protocol_version", &self.protocol_version)?;
+        evidence.serialize_field("protocol_version_name", &self.protocol_version_name())?;
+        evidence.serialize_field("named_group", &self.named_group)?;
+        evidence.serialize_field(
+            "named_group_name",
+            &self.named_group().map(|group| format!("{group:?}")),
+        )?;
+        evidence.serialize_field("cipher_suite", &self.cipher_suite)?;
+        evidence.serialize_field("cipher_suite_name", &format!("{:?}", self.cipher_suite()))?;
+        evidence.serialize_field("peer_certificates", &self.peer_certificates)?;
+        evidence.end()
+    }
+}
+
 impl HandshakeEvidence {
+    pub fn protocol_version_name(&self) -> &'static str {
+        match self.protocol_version() {
+            ProtocolVersion::SSLv2 => "SSL 2.0",
+            ProtocolVersion::SSLv3 => "SSL 3.0",
+            ProtocolVersion::TLSv1_0 => "TLS 1.0",
+            ProtocolVersion::TLSv1_1 => "TLS 1.1",
+            ProtocolVersion::TLSv1_2 => "TLS 1.2",
+            ProtocolVersion::TLSv1_3 => "TLS 1.3",
+            _ => "Unknown",
+        }
+    }
+
     pub fn protocol_version(&self) -> ProtocolVersion {
         self.protocol_version.into()
     }
@@ -355,5 +396,39 @@ impl<IO> fmt::Debug for AuthorizedHybridStream<IO> {
         formatter
             .debug_struct("AuthorizedHybridStream")
             .finish_non_exhaustive()
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for AuthorizedHybridStream<IO> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_read(context, buffer)
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncWrite for AuthorizedHybridStream<IO> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_write(context, bytes)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().0).poll_shutdown(context)
     }
 }

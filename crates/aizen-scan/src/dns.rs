@@ -22,7 +22,7 @@ impl Resolver {
     pub(crate) async fn resolve(
         &self,
         target: &Target,
-    ) -> Result<impl Iterator<Item = SocketAddr>, ProbeError> {
+    ) -> Result<impl ExactSizeIterator<Item = SocketAddr>, ProbeError> {
         if let Ok(ip) = target.host().parse::<IpAddr>() {
             return Ok(Addresses::Literal(std::iter::once(SocketAddr::new(
                 ip,
@@ -54,10 +54,24 @@ enum Addresses {
 impl Iterator for Addresses {
     type Item = SocketAddr;
 
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Literal(address) => address.next(),
             Self::Resolved(addresses) => addresses.next(),
+        }
+    }
+}
+
+impl ExactSizeIterator for Addresses {
+    fn len(&self) -> usize {
+        match self {
+            Self::Literal(address) => address.len(),
+            Self::Resolved(addresses) => addresses.len(),
         }
     }
 }

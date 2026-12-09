@@ -1,11 +1,13 @@
 mod gate;
+mod service;
+mod tunnel;
 
 use std::{
     cell::Cell,
     error::Error,
     io::{self, BufWriter, Write},
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
@@ -14,6 +16,7 @@ use aizen_scan::{NegotiationPolicy, ScanOptions, ScanOutcome, ScanReport, Scanne
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures_util::{stream, StreamExt};
 use rustls::RootCertStore;
+use rustls_pki_types::{pem::PemObject, CertificateDer};
 use tokio::{
     fs::File,
     io::{AsyncBufReadExt, BufReader},
@@ -32,6 +35,8 @@ enum Command {
     Scan(ScanArgs),
     /// Terminate hybrid-capable TLS and forward HTTP requests upstream.
     Gate(gate::GateArgs),
+    /// Forward TCP streams through mutually authenticated hybrid TLS.
+    Tunnel(tunnel::TunnelArgs),
 }
 
 #[derive(Args)]
@@ -51,6 +56,9 @@ struct ScanArgs {
     /// Skip certificate chain, hostname and date validation. Mark results unverified.
     #[arg(long)]
     insecure: bool,
+    /// Additional PEM trust roots for strict certificate verification.
+    #[arg(long, conflicts_with = "insecure")]
+    ca_cert: Option<PathBuf>,
     /// Timeout in seconds for each of DNS, TCP connect and TLS handshake.
     #[arg(long, default_value = "5")]
     timeout: NonZeroU64,
@@ -106,6 +114,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         match command {
             Command::Scan(args) => scan(args).await,
             Command::Gate(args) => gate::run(args).await.map(|()| ExitCode::SUCCESS),
+            Command::Tunnel(args) => tunnel::run(args).await.map(|()| ExitCode::SUCCESS),
         }
     });
     // A system DNS lookup can outlive the deadline of its probe.
@@ -156,7 +165,11 @@ async fn scan(args: ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     let roots = if args.insecure {
         RootCertStore::empty()
     } else {
-        public_roots()
+        let mut roots = public_roots();
+        if let Some(path) = args.ca_cert.as_deref() {
+            add_pem_roots(&mut roots, path)?;
+        }
+        roots
     };
     let scanner = Scanner::new(
         ScanOptions {
@@ -224,8 +237,19 @@ fn write_row(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
             let group = evidence
                 .named_group()
                 .map_or_else(|| "-".into(), |group| format!("{group:?}"));
-            write!(out, "{target}\t{ip}\t{:?}\t{group}\t{hybrid_protected}\t{certificate_trust:?}\t{risk:?}\t", evidence.protocol_version())?;
-            serde_json::to_writer(&mut *out, evidence.peer_certificates())?;
+            let version = evidence.protocol_version_name();
+            write!(out, "{target}\t{ip}\t{version}\t{group}\t{hybrid_protected}\t{certificate_trust:?}\t{risk:?}\t")?;
+            if let Some(leaf) = evidence.peer_certificates().first() {
+                write!(out, "{}", leaf.public_key_algorithm())?;
+                if let Some(bits) = leaf.public_key_bits {
+                    write!(out, " {bits}-bit")?;
+                }
+                if let Ok(expiry) = time::OffsetDateTime::from_unix_timestamp(leaf.not_after_unix) {
+                    write!(out, ", expires {}", expiry.date())?;
+                }
+            } else {
+                write!(out, "-")?;
+            }
             writeln!(out)
         }
         ScanOutcome::Failure { error } => {
@@ -236,4 +260,15 @@ fn write_row(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
 
 fn public_roots() -> RootCertStore {
     webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect()
+}
+
+fn add_pem_roots(roots: &mut RootCertStore, path: &Path) -> Result<(), Box<dyn Error>> {
+    let before = roots.len();
+    for certificate in CertificateDer::pem_file_iter(path)? {
+        roots.add(certificate?)?;
+    }
+    if roots.len() == before {
+        return Err(format!("{} contains no PEM certificates", path.display()).into());
+    }
+    Ok(())
 }
