@@ -34,10 +34,10 @@ Download the archive and its SHA-256 checksum from [GitHub Releases](https://git
 | Linux x86-64 | `x86_64-unknown-linux-gnu` |
 | Linux ARM64 | `aarch64-unknown-linux-gnu` |
 
-For example, on macOS Apple Silicon:
+For example, to install v0.2.0 on macOS Apple Silicon once its release assets are available:
 
 ```sh
-version=v0.1.0
+version=v0.2.0
 target=aarch64-apple-darwin
 package="aizen-${version}-${target}"
 base_url="https://github.com/aizen-rs/aizen/releases/download/${version}"
@@ -53,17 +53,17 @@ Add `$HOME/.local/bin` to your `PATH` if needed, then run `aizen --version`.
 
 ### Cargo
 
-Once version `0.1.0` is available on crates.io, install the CLI with:
+Once version `0.2.0` is available on crates.io, install the CLI with:
 
 ```sh
-cargo install aizen --version 0.1.0 --locked
+cargo install aizen --version 0.2.0 --locked
 ```
 
 To install from a checkout of this repository, run `cargo install --path crates/aizen --locked`.
 
 ### Use `aizen-core` as a library
 
-Add the crate with `cargo add aizen-core@0.1.0`. The following example lists the key exchange groups offered under the hybrid-preferred policy.
+Add the crate with `cargo add aizen-core@0.2.0`. The following example lists the key exchange groups offered under the hybrid-preferred policy.
 
 ```rust
 use aizen_core::{crypto::key_exchange_groups, policy::NegotiationPolicy};
@@ -109,7 +109,13 @@ A successful hybrid scan can produce the following fields in its JSON report (ab
 
 JSON includes both TLS wire identifiers and readable names. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--ca-cert private-root.pem` to verify a privately issued certificate. Use `--insecure` separately to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
 
-In v0.2.0, use `--format cbom` to export observed TLS assets as CycloneDX 1.6 JSON. The export uses the same scan data and keeps stdout reserved for the BOM. Failed probes go to stderr and are counted in the BOM metadata. The dependency spool uses an automatically cleaned temporary file capped at 64 MiB.
+### CycloneDX CBOM
+
+```sh
+aizen scan internal.example:8443 --ca-cert private-root.pem --format cbom > crypto-bom.json
+```
+
+CycloneDX 1.6 CBOM records the TLS assets observed by the scan, including the negotiated group, cipher suite, and certificate public-key metadata. Exporting reuses those observations without additional probes. Stdout contains the BOM, and failed probes are reported on stderr and counted in the BOM metadata. Add `--fail-on-vulnerable` to return exit code 1 when a target lacks hybrid negotiation evidence. The dependency spool uses an automatically cleaned temporary file capped at 64 MiB.
 
 ## Gateway quickstart
 
@@ -155,7 +161,7 @@ upstream = "http://127.0.0.1:8080"
 aizen gate --listen 0.0.0.0:443 --config gate.toml
 ```
 
-Each connection stays on the route selected by SNI. A request for a different host receives HTTP 421. On Unix, update the configured certificate and key files, then send `SIGHUP` to this gateway process. The gateway validates and swaps the full identity table in one operation. Existing connections retain their TLS session, and a failed reload leaves the serving table intact. Route policies and upstreams are loaded at startup.
+Each connection stays on the route selected by SNI. A request for a different host receives HTTP 421. On Unix, update the configured certificate and key files, then send `SIGHUP` to this gateway process. For a process whose ID is stored in `gate_pid`, run `kill -HUP "$gate_pid"`. The gateway validates and swaps the full identity table in one operation. Existing connections retain their TLS session, and a failed reload leaves the serving table intact. Route policies and upstreams are loaded at startup.
 
 Use `aizen gate --help` for the connection, request, stream and header limits.
 
