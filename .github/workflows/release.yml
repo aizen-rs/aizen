@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.deleted == false
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      TARGET: ${{ matrix.target }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up native stable Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [[ "$host" != "$TARGET" ]]; then
+            echo "::error::Native Rust target is $host, expected $TARGET"
+            exit 1
+          fi
+      - name: Build Aizen
+        run: cargo build --locked --release --package aizen --target "$TARGET"
+      - name: Package and checksum
+        shell: bash
+        run: |
+          package="aizen-${RELEASE_TAG}-${TARGET}"
+          mkdir -p dist "staging/$package"
+          install -m 0755 "target/$TARGET/release/aizen" "staging/$package/aizen"
+          install -m 0644 README.md LICENSE-MIT LICENSE-APACHE "staging/$package/"
+          tar -czf "dist/$package.tar.gz" -C staging "$package"
+          cd dist
+          shasum -a 256 "$package.tar.gz" > "$package.tar.gz.sha256"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: aizen-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: aizen-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and publish release assets
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          assets=()
+          for target in aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            archive="aizen-${RELEASE_TAG}-${target}.tar.gz"
+            shasum -a 256 -c "$archive.sha256"
+            assets+=("$archive" "$archive.sha256")
+          done
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes
+          fi

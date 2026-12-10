@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup override set stable
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy and tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo clippy --locked --workspace --all-targets
+          cargo test --locked --workspace
