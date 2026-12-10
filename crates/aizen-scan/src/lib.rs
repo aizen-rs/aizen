@@ -1,5 +1,6 @@
 //! Bounded asynchronous TLS probes for explicitly supplied endpoints.
 
+pub mod cbom;
 mod dns;
 mod target;
 
