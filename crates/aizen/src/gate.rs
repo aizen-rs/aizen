@@ -1,14 +1,14 @@
 use std::{
     error::Error,
     net::SocketAddr,
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::PathBuf,
     time::Duration,
 };
 
 use crate::service::{identity, init_logging, shutdown_signal};
 use aizen_core::crypto::{HybridServer, IngressPolicy};
-use aizen_gate::{Gate, GateLimits, TlsIdentity, VirtualHostConfig};
+use aizen_gate::{Gate, GateLimits, HttpLimits, TlsIdentity, VirtualHostConfig};
 use clap::{Args, ValueEnum};
 use hyper::Uri;
 use serde::Deserialize;
@@ -40,6 +40,21 @@ pub(crate) struct GateArgs {
     /// Maximum concurrent client connections, including handshakes.
     #[arg(long, default_value = "256")]
     max_connections: NonZeroUsize,
+    /// Maximum in-flight HTTP requests across ingress connections.
+    #[arg(long, default_value = "256")]
+    max_inflight_requests: NonZeroUsize,
+    /// Maximum open upstream TCP connections across all routes.
+    #[arg(long, default_value = "256")]
+    max_upstream_connections: NonZeroUsize,
+    /// Maximum open upstream TCP connections per route.
+    #[arg(long, default_value = "8")]
+    max_connections_per_upstream: NonZeroUsize,
+    /// Maximum concurrent streams per inbound HTTP/2 connection.
+    #[arg(long, default_value = "32")]
+    max_streams_per_connection: NonZeroU32,
+    /// Maximum uncompressed HTTP/2 header list size in bytes.
+    #[arg(long, default_value = "65536")]
+    max_header_bytes: NonZeroU32,
     /// Deadline in seconds for each TCP connect or TLS handshake.
     #[arg(long, default_value = "5")]
     handshake_timeout: NonZeroU64,
@@ -120,8 +135,15 @@ pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
         write_timeout: Duration::from_secs(args.write_timeout.get()),
         shutdown_timeout: Duration::from_secs(args.shutdown_timeout.get()),
     };
+    let http = HttpLimits {
+        max_inflight_requests: args.max_inflight_requests,
+        max_upstream_connections: args.max_upstream_connections,
+        max_connections_per_upstream: args.max_connections_per_upstream,
+        max_streams_per_connection: args.max_streams_per_connection,
+        max_header_bytes: args.max_header_bytes,
+    };
     let gate = if let Some(path) = args.config {
-        Gate::from_routes(load_routes(&path)?, limits).await?
+        Gate::from_routes_with_http_limits(load_routes(&path)?, limits, http).await?
     } else {
         let (chain, key) = identity(
             args.cert.as_deref().ok_or("missing --cert")?,
@@ -132,11 +154,12 @@ pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
             crate::add_pem_roots(&mut roots, &ca)?;
         }
         let ingress = HybridServer::for_ingress(args.policy.into(), chain, key)?;
-        Gate::new(
+        Gate::with_http_limits(
             ingress,
             args.upstream.ok_or("missing --upstream")?,
             roots,
             limits,
+            http,
         )
         .await?
     };

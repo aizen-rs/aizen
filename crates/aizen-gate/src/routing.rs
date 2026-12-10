@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{hash_map::Entry, HashMap},
+    sync::Arc,
 };
 
 use aizen_core::{
@@ -11,9 +12,9 @@ use http::uri::Authority;
 use hyper::{body::Incoming, header, Request, Uri, Version};
 use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer};
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, sync::Semaphore};
 
-use crate::{upstream::Upstream, GateError, GateLimits};
+use crate::{upstream::Upstream, GateError, GateLimits, HttpLimits};
 
 /// Server identity material consumed when constructing a virtual host.
 pub struct TlsIdentity {
@@ -33,13 +34,13 @@ pub struct VirtualHostConfig {
 #[derive(Debug)]
 pub(crate) struct Route {
     pub(crate) ingress: IngressTls,
-    pub(crate) upstream: Upstream,
+    pub(crate) upstream: Arc<Upstream>,
 }
 
 #[derive(Debug)]
 pub(crate) enum Routing {
     Single(Box<Route>),
-    Sni(HashMap<String, Route>),
+    Sni(HashMap<Arc<str>, Route>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +55,8 @@ impl Routing {
     pub(crate) async fn build(
         configs: Vec<VirtualHostConfig>,
         limits: GateLimits,
+        http: HttpLimits,
+        global_connections: Arc<Semaphore>,
     ) -> Result<Self, GateError> {
         if configs.is_empty() {
             return Err(GateError::NoRoutes);
@@ -67,21 +70,27 @@ impl Routing {
             {
                 return Err(GateError::InvalidDomain(config.domain));
             }
-            let Entry::Vacant(entry) = routes.entry(name.into_owned()) else {
+            let Entry::Vacant(entry) = routes.entry(Arc::from(name.as_ref())) else {
                 return Err(GateError::DuplicateDomain(config.domain));
             };
             let ingress = HybridServer::for_ingress(
                 config.policy,
                 config.identity.chain,
                 config.identity.key,
-            )?;
+            )?
+            .with_alpn(crate::http_alpn());
             let upstream = Upstream::new(
                 config.upstream,
                 config.upstream_roots,
-                limits.handshake_timeout,
+                limits,
+                http,
+                Arc::clone(&global_connections),
             )
             .await?;
-            entry.insert(Route { ingress, upstream });
+            entry.insert(Route {
+                ingress,
+                upstream: Arc::new(upstream),
+            });
         }
         Ok(Self::Sni(routes))
     }
@@ -89,9 +98,20 @@ impl Routing {
     pub(crate) async fn accept(
         &self,
         socket: TcpStream,
-    ) -> Result<(IngressConnection<TcpStream>, Option<&str>, &Upstream), IngressError> {
+    ) -> Result<
+        (
+            IngressConnection<TcpStream>,
+            Option<Arc<str>>,
+            Arc<Upstream>,
+        ),
+        IngressError,
+    > {
         match self {
-            Self::Single(route) => Ok((route.ingress.accept(socket).await?, None, &route.upstream)),
+            Self::Single(route) => Ok((
+                route.ingress.accept(socket).await?,
+                None,
+                Arc::clone(&route.upstream),
+            )),
             Self::Sni(routes) => {
                 let hello = IngressTls::begin(socket).await?;
                 let client_hello = hello.client_hello();
@@ -104,7 +124,7 @@ impl Routing {
                     .get_key_value(name.as_ref())
                     .ok_or(IngressError::UnknownName)?;
                 let tls = hello.accept(&route.ingress).await?;
-                Ok((tls, Some(name), &route.upstream))
+                Ok((tls, Some(Arc::clone(name)), Arc::clone(&route.upstream)))
             }
         }
     }

@@ -1,6 +1,9 @@
 use std::{
     convert::Infallible,
+    future::Future,
+    io,
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -10,9 +13,11 @@ use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
 };
 
-use crate::{
-    upstream::{Driver, Upstream},
-    GateLimits,
+use crate::{upstream::Upstream, GateLimits};
+
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{sleep, Sleep},
 };
 
 const PQC_GROUP: &str = "x-aizen-pqc-group";
@@ -22,29 +27,57 @@ pub(crate) struct IngressMetadata {
     pub(crate) hybrid: bool,
 }
 
-/// Streams data frames without collecting payloads. The response owns its driver.
+/// Streams data frames and applies an idle deadline to each body independently.
 pub(crate) struct ProxyBody {
     incoming: Option<Incoming>,
-    _driver: Option<Driver>,
+    deadline: Option<Pin<Box<Sleep>>>,
+    armed: bool,
+    idle_timeout: std::time::Duration,
+    _request: Option<Arc<OwnedSemaphorePermit>>,
 }
 
 impl Body for ProxyBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        if let Some(incoming) = &mut self.incoming {
-            loop {
-                match Pin::new(&mut *incoming).poll_frame(context) {
-                    Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => continue,
-                    other => return other,
+        let this = self.as_mut().get_mut();
+        let Some(incoming) = &mut this.incoming else {
+            return Poll::Ready(None);
+        };
+        loop {
+            match Pin::new(&mut *incoming).poll_frame(context) {
+                Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => continue,
+                Poll::Ready(frame) => {
+                    this.armed = false;
+                    return Poll::Ready(frame.map(|result| result.map_err(Into::into)));
+                }
+                Poll::Pending => {
+                    if !this.armed {
+                        let timer = sleep(this.idle_timeout);
+                        if let Some(deadline) = &mut this.deadline {
+                            deadline.as_mut().reset(timer.deadline());
+                        } else {
+                            this.deadline = Some(Box::pin(timer));
+                        }
+                        this.armed = true;
+                    }
+                    let deadline = this.deadline.as_mut().expect("timer has been installed");
+                    return if deadline.as_mut().poll(context).is_ready() {
+                        Poll::Ready(Some(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP body stalled",
+                        )
+                        .into())))
+                    } else {
+                        Poll::Pending
+                    };
                 }
             }
         }
-        Poll::Ready(None)
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -63,10 +96,15 @@ pub(crate) async fn forward(
     upstream: &Upstream,
     ingress: &IngressMetadata,
     limits: GateLimits,
+    inflight: &Arc<Semaphore>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     if request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE) {
         return Ok(empty(StatusCode::METHOD_NOT_ALLOWED));
     }
+    let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
+        return Ok(empty(StatusCode::SERVICE_UNAVAILABLE));
+    };
+    let downstream_version = request.version();
     let path = match request.uri().path_and_query().cloned() {
         Some(path) => path,
         None => return Ok(empty(StatusCode::BAD_REQUEST)),
@@ -79,7 +117,6 @@ pub(crate) async fn forward(
     headers.remove("x-forwarded-host");
     headers.remove(PQC_GROUP);
     headers.insert(header::HOST, upstream.authority.clone());
-    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
     headers.insert("x-forwarded-for", ingress.peer_ip.clone());
     headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
     if ingress.hybrid {
@@ -87,15 +124,20 @@ pub(crate) async fn forward(
     }
 
     let started = tokio::time::Instant::now();
+    let permit = Arc::new(permit);
     let request = request.map(|body| ProxyBody {
         incoming: Some(body),
-        _driver: None,
+        deadline: None,
+        armed: false,
+        idle_timeout: limits.read_timeout,
+        _request: Some(Arc::clone(&permit)),
     });
     let response = match upstream.request(request, limits).await {
-        Ok((mut response, driver)) => {
+        Ok(mut response) => {
             if response.status() == StatusCode::SWITCHING_PROTOCOLS {
                 return Ok(empty(StatusCode::BAD_GATEWAY));
             }
+            *response.version_mut() = downstream_version;
             strip_hop_headers(response.headers_mut());
             tracing::debug!(
                 link = "upstream",
@@ -105,16 +147,15 @@ pub(crate) async fn forward(
             );
             response.map(|body| ProxyBody {
                 incoming: Some(body),
-                _driver: Some(driver),
+                deadline: None,
+                armed: false,
+                idle_timeout: limits.read_timeout,
+                _request: Some(permit),
             })
         }
         Err(error) => {
             tracing::debug!(link = "upstream", %error, "upstream request failed");
-            empty(if error.is_timeout() {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
-            })
+            empty(error.status())
         }
     };
     Ok(response)
@@ -123,7 +164,10 @@ pub(crate) async fn forward(
 pub(crate) fn empty(status: StatusCode) -> Response<ProxyBody> {
     let mut response = Response::new(ProxyBody {
         incoming: None,
-        _driver: None,
+        deadline: None,
+        armed: false,
+        idle_timeout: std::time::Duration::ZERO,
+        _request: None,
     });
     *response.status_mut() = status;
     response

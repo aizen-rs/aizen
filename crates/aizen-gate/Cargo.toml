@@ -20,6 +20,7 @@ tokio-rustls.workspace = true
 tokio-io-timeout.workspace = true
 hyper.workspace = true
 http.workspace = true
+tower-service.workspace = true
 hyper-util.workspace = true
 tracing.workspace = true
 

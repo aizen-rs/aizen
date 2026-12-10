@@ -1,22 +1,36 @@
-use std::{fmt, io, net::SocketAddr, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use aizen_core::{crypto::client_config, policy::NegotiationPolicy};
-use hyper::{body::Incoming, client::conn::http1, header::HeaderValue, Request, Response, Uri};
-use hyper_util::rt::TokioIo;
+use hyper::{body::Incoming, header::HeaderValue, Request, Response, Uri};
+use hyper_util::{
+    client::legacy::{
+        connect::{Connected, Connection},
+        Client,
+    },
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
 use rustls::RootCertStore;
 use rustls_pki_types::ServerName;
 use thiserror::Error;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{lookup_host, TcpStream},
-    task::JoinHandle,
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
 use tokio_rustls::TlsConnector;
+use tower_service::Service;
 
-use crate::{proxy::ProxyBody, timeout_stream, GateError, GateLimits};
+use crate::{proxy::ProxyBody, timeout_stream, GateError, GateLimits, HttpLimits};
 
-/// The upstream security policy is independent of the ingress policy.
 enum Transport {
     Http,
     VerifiedClassicalTls {
@@ -36,13 +50,15 @@ impl fmt::Debug for Transport {
 
 #[derive(Debug)]
 pub(crate) struct Upstream {
-    addresses: Box<[SocketAddr]>,
+    origin: Uri,
     pub(crate) authority: HeaderValue,
-    transport: Transport,
+    client: Client<Connector, ProxyBody>,
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum UpstreamError {
+    #[error("upstream connection capacity reached")]
+    Capacity,
     #[error("upstream TCP or TLS operation timed out")]
     ConnectTimeout,
     #[error("upstream TCP connect failed: {0}")]
@@ -51,26 +67,34 @@ pub(crate) enum UpstreamError {
     Tls(#[source] io::Error),
     #[error("upstream HTTP response timed out")]
     ResponseTimeout,
+    #[error("invalid upstream request URI")]
+    InvalidUri,
     #[error("upstream HTTP failed: {0}")]
-    Http(#[from] hyper::Error),
+    Http(#[from] hyper_util::client::legacy::Error),
 }
 
 impl UpstreamError {
-    pub(crate) fn is_timeout(&self) -> bool {
-        if matches!(self, Self::ConnectTimeout | Self::ResponseTimeout) {
-            return true;
-        }
-        let mut error: &dyn std::error::Error = self;
-        while let Some(source) = error.source() {
-            if source
+    pub(crate) fn status(&self) -> hyper::StatusCode {
+        use hyper::StatusCode;
+        let mut source: Option<&(dyn std::error::Error + 'static)> = Some(self);
+        while let Some(error) = source {
+            match error.downcast_ref::<Self>() {
+                Some(Self::Capacity) => return StatusCode::SERVICE_UNAVAILABLE,
+                Some(Self::ConnectTimeout | Self::ResponseTimeout) => {
+                    return StatusCode::GATEWAY_TIMEOUT
+                }
+                Some(Self::InvalidUri) => return StatusCode::BAD_REQUEST,
+                _ => {}
+            }
+            if error
                 .downcast_ref::<io::Error>()
                 .is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
             {
-                return true;
+                return StatusCode::GATEWAY_TIMEOUT;
             }
-            error = source;
+            source = error.source();
         }
-        false
+        StatusCode::BAD_GATEWAY
     }
 }
 
@@ -78,7 +102,9 @@ impl Upstream {
     pub(crate) async fn new(
         uri: Uri,
         roots: RootCertStore,
-        limit: Duration,
+        limits: GateLimits,
+        http: HttpLimits,
+        global_connections: Arc<Semaphore>,
     ) -> Result<Self, GateError> {
         if uri
             .path_and_query()
@@ -100,7 +126,8 @@ impl Upstream {
             Some("https") => {
                 let server_name = ServerName::try_from(host.to_owned())
                     .map_err(|_| GateError::InvalidUpstream)?;
-                let config = client_config(NegotiationPolicy::ClassicOnly, roots)?;
+                let mut config = client_config(NegotiationPolicy::ClassicOnly, roots)?;
+                Arc::make_mut(&mut config).alpn_protocols = crate::http_alpn();
                 (
                     Transport::VerifiedClassicalTls {
                         connector: TlsConnector::from(config),
@@ -121,7 +148,7 @@ impl Upstream {
             None if authority.as_str() == raw_host => default_port,
             None => return Err(GateError::InvalidUpstream),
         };
-        let addresses: Box<[_]> = timeout(limit, lookup_host((host, port)))
+        let addresses: Box<[_]> = timeout(limits.handshake_timeout, lookup_host((host, port)))
             .await
             .map_err(|_| GateError::UpstreamResolveTimeout)?
             .map_err(GateError::UpstreamResolve)?
@@ -131,20 +158,83 @@ impl Upstream {
         }
         let authority =
             HeaderValue::from_str(authority.as_str()).map_err(|_| GateError::InvalidUpstream)?;
-        Ok(Self {
+        let connector = Connector(Arc::new(UpstreamTransport {
             addresses,
-            authority,
             transport,
+            limits,
+            global_connections,
+            route_connections: Arc::new(Semaphore::new(http.max_connections_per_upstream.get())),
+        }));
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(limits.read_timeout)
+            .pool_max_idle_per_host(1)
+            .http1_max_buf_size(64 * 1024)
+            .http2_max_header_list_size(http.max_header_bytes.get())
+            .http2_initial_max_send_streams(http.max_streams_per_connection.get() as usize)
+            .http2_max_send_buf_size(64 * 1024)
+            .retry_canceled_requests(false)
+            .build(connector);
+        Ok(Self {
+            origin: uri,
+            authority,
+            client,
         })
     }
 
     pub(crate) async fn request(
         &self,
-        request: Request<ProxyBody>,
+        mut request: Request<ProxyBody>,
         limits: GateLimits,
-    ) -> Result<(Response<Incoming>, Driver), UpstreamError> {
+    ) -> Result<Response<Incoming>, UpstreamError> {
+        let mut parts = self.origin.clone().into_parts();
+        parts.path_and_query = request.uri().path_and_query().cloned();
+        *request.uri_mut() = Uri::from_parts(parts).map_err(|_| UpstreamError::InvalidUri)?;
+        timeout(limits.read_timeout, self.client.request(request))
+            .await
+            .map_err(|_| UpstreamError::ResponseTimeout)?
+            .map_err(UpstreamError::Http)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Connector(Arc<UpstreamTransport>);
+
+#[derive(Debug)]
+struct UpstreamTransport {
+    addresses: Box<[SocketAddr]>,
+    transport: Transport,
+    limits: GateLimits,
+    route_connections: Arc<Semaphore>,
+    global_connections: Arc<Semaphore>,
+}
+
+impl Service<Uri> for Connector {
+    type Response = TokioIo<UpstreamIo>;
+    type Error = UpstreamError;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Uri) -> Self::Future {
+        let config = Arc::clone(&self.0);
+        Box::pin(async move { config.connect().await })
+    }
+}
+
+impl UpstreamTransport {
+    async fn connect(&self) -> Result<TokioIo<UpstreamIo>, UpstreamError> {
+        let permits = [&self.route_connections, &self.global_connections].map(|semaphore| {
+            Arc::clone(semaphore)
+                .try_acquire_owned()
+                .map_err(|_| UpstreamError::Capacity)
+        });
+        let [route, global] = permits;
+        let permits = [route?, global?];
         let socket = timeout(
-            limits.handshake_timeout,
+            self.limits.handshake_timeout,
             TcpStream::connect(self.addresses.as_ref()),
         )
         .await
@@ -152,7 +242,7 @@ impl Upstream {
         .map_err(UpstreamError::Tcp)?;
         let _ = socket.set_nodelay(true);
         let peer = socket.peer_addr().ok();
-        match &self.transport {
+        let (io, h2): (Pin<Box<dyn AsyncIo>>, bool) = match &self.transport {
             Transport::Http => {
                 tracing::debug!(
                     link = "upstream",
@@ -160,7 +250,7 @@ impl Upstream {
                     ?peer,
                     "upstream connection established"
                 );
-                exchange(socket, request, limits).await
+                (Box::pin(timeout_stream(socket, self.limits, false)), false)
             }
             Transport::VerifiedClassicalTls {
                 connector,
@@ -168,51 +258,75 @@ impl Upstream {
             } => {
                 let started = tokio::time::Instant::now();
                 let tls = timeout(
-                    limits.handshake_timeout,
+                    self.limits.handshake_timeout,
                     connector.connect(server_name.clone(), socket),
                 )
                 .await
                 .map_err(|_| UpstreamError::ConnectTimeout)?
                 .map_err(UpstreamError::Tls)?;
                 let connection = tls.get_ref().1;
+                let h2 = connection.alpn_protocol() == Some(b"h2");
                 tracing::debug!(
-                    link = "upstream", transport = "https", ?peer,
+                    link = "upstream", transport = "https", ?peer, h2,
                     tls_version = ?connection.protocol_version(),
                     named_group = ?connection.negotiated_key_exchange_group().map(|group| group.name()),
                     handshake_ms = started.elapsed().as_millis() as u64,
                     "upstream TLS connection established"
                 );
-                exchange(tls, request, limits).await
+                (Box::pin(timeout_stream(tls, self.limits, h2)), h2)
             }
+        };
+        Ok(TokioIo::new(UpstreamIo {
+            io,
+            h2,
+            _permits: permits,
+        }))
+    }
+}
+
+trait AsyncIo: AsyncRead + AsyncWrite + Send + Sync {}
+impl<T: AsyncRead + AsyncWrite + Send + Sync> AsyncIo for T {}
+
+struct UpstreamIo {
+    io: Pin<Box<dyn AsyncIo>>,
+    h2: bool,
+    _permits: [OwnedSemaphorePermit; 2],
+}
+
+impl Connection for UpstreamIo {
+    fn connected(&self) -> Connected {
+        if self.h2 {
+            Connected::new().negotiated_h2()
+        } else {
+            Connected::new()
         }
     }
 }
 
-/// Couples the upstream driver lifetime to the outstanding request or response body.
-pub(crate) struct Driver(JoinHandle<()>);
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
+impl AsyncRead for UpstreamIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.io.as_mut().poll_read(cx, buf)
     }
 }
 
-async fn exchange<IO: AsyncRead + AsyncWrite + Send + 'static>(
-    io: IO,
-    request: Request<ProxyBody>,
-    limits: GateLimits,
-) -> Result<(Response<Incoming>, Driver), UpstreamError> {
-    let (mut sender, connection) = http1::Builder::new()
-        .max_buf_size(64 * 1024)
-        .handshake(TokioIo::new(Box::pin(timeout_stream(io, limits))))
-        .await?;
-    let driver = Driver(tokio::spawn(async move {
-        if let Err(error) = connection.await {
-            tracing::debug!(link = "upstream", %error, "upstream HTTP connection ended with an error");
-        }
-    }));
-    let response = timeout(limits.read_timeout, sender.send_request(request))
-        .await
-        .map_err(|_| UpstreamError::ResponseTimeout)??;
-    Ok((response, driver))
+impl AsyncWrite for UpstreamIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.io.as_mut().poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.as_mut().poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.io.as_mut().poll_shutdown(cx)
+    }
 }

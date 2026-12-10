@@ -9,7 +9,7 @@ use std::{
     future::Future,
     io::{self, Write},
     net::SocketAddr,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     sync::Arc,
     time::Duration,
 };
@@ -19,13 +19,19 @@ use aizen_core::{
     error::ConfigError,
     net::{serve_bounded, ConnectionDrain},
 };
-use hyper::{header::HeaderValue, server::conn::http1, service::service_fn, Uri};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper::{
+    header::HeaderValue,
+    server::conn::{http1, http2},
+    service::service_fn,
+    Uri,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::{NamedGroup, RootCertStore};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
     time::timeout,
 };
 use tokio_io_timeout::TimeoutStream;
@@ -55,9 +61,49 @@ impl Default for GateLimits {
     }
 }
 
+/// HTTP resource limits, independent of TCP ingress capacity.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpLimits {
+    pub max_inflight_requests: NonZeroUsize,
+    pub max_upstream_connections: NonZeroUsize,
+    pub max_connections_per_upstream: NonZeroUsize,
+    pub max_streams_per_connection: NonZeroU32,
+    pub max_header_bytes: NonZeroU32,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            max_inflight_requests: NonZeroUsize::new(256).unwrap(),
+            max_upstream_connections: NonZeroUsize::new(256).unwrap(),
+            max_connections_per_upstream: NonZeroUsize::new(8).unwrap(),
+            max_streams_per_connection: NonZeroU32::new(32).unwrap(),
+            max_header_bytes: NonZeroU32::new(64 * 1024).unwrap(),
+        }
+    }
+}
+
+impl HttpLimits {
+    fn validate(self) -> Result<(), GateError> {
+        if [
+            self.max_inflight_requests,
+            self.max_upstream_connections,
+            self.max_connections_per_upstream,
+        ]
+        .iter()
+        .any(|limit| limit.get() > Semaphore::MAX_PERMITS)
+        {
+            return Err(GateError::InvalidHttpLimits);
+        }
+        Ok(())
+    }
+}
+
 /// Gateway startup and listener failures.
 #[derive(Debug, Error)]
 pub enum GateError {
+    #[error("HTTP concurrency limits exceed the supported range")]
+    InvalidHttpLimits,
     #[error("at least one virtual host is required")]
     NoRoutes,
     #[error("invalid virtual-host domain {0:?}")]
@@ -83,6 +129,8 @@ pub enum GateError {
 pub struct Gate {
     routing: Routing,
     limits: GateLimits,
+    http: HttpLimits,
+    inflight: Arc<Semaphore>,
 }
 
 impl Gate {
@@ -93,13 +141,41 @@ impl Gate {
         upstream_roots: RootCertStore,
         limits: GateLimits,
     ) -> Result<Self, GateError> {
-        Ok(Self {
-            routing: Routing::Single(Box::new(Route {
-                ingress,
-                upstream: Upstream::new(upstream, upstream_roots, limits.handshake_timeout).await?,
+        Self::with_http_limits(
+            ingress,
+            upstream,
+            upstream_roots,
+            limits,
+            HttpLimits::default(),
+        )
+        .await
+    }
+
+    /// Prepare a single-upstream gateway with explicit HTTP limits.
+    pub async fn with_http_limits(
+        ingress: IngressTls,
+        upstream: Uri,
+        upstream_roots: RootCertStore,
+        limits: GateLimits,
+        http: HttpLimits,
+    ) -> Result<Self, GateError> {
+        http.validate()?;
+        let upstream = Upstream::new(
+            upstream,
+            upstream_roots,
+            limits,
+            http,
+            Arc::new(Semaphore::new(http.max_upstream_connections.get())),
+        )
+        .await?;
+        Ok(Self::configured(
+            Routing::Single(Box::new(Route {
+                ingress: ingress.with_alpn(http_alpn()),
+                upstream: Arc::new(upstream),
             })),
             limits,
-        })
+            http,
+        ))
     }
 
     /// Prepare exact-name virtual hosts before accepting traffic.
@@ -107,10 +183,32 @@ impl Gate {
         routes: Vec<VirtualHostConfig>,
         limits: GateLimits,
     ) -> Result<Self, GateError> {
-        Ok(Self {
-            routing: Routing::build(routes, limits).await?,
+        Self::from_routes_with_http_limits(routes, limits, HttpLimits::default()).await
+    }
+
+    pub async fn from_routes_with_http_limits(
+        routes: Vec<VirtualHostConfig>,
+        limits: GateLimits,
+        http: HttpLimits,
+    ) -> Result<Self, GateError> {
+        http.validate()?;
+        let routing = Routing::build(
+            routes,
             limits,
-        })
+            http,
+            Arc::new(Semaphore::new(http.max_upstream_connections.get())),
+        )
+        .await?;
+        Ok(Self::configured(routing, limits, http))
+    }
+
+    fn configured(routing: Routing, limits: GateLimits, http: HttpLimits) -> Self {
+        Self {
+            routing,
+            limits,
+            http,
+            inflight: Arc::new(Semaphore::new(http.max_inflight_requests.get())),
+        }
     }
 
     /// Serve until shutdown. Stop accepting immediately and drain HTTP connections
@@ -162,39 +260,88 @@ impl Gate {
             handshake_ms = started.elapsed().as_millis() as u64, "TLS handshake accepted"
         );
 
-        let metadata = proxy::IngressMetadata {
-            peer_ip: forwarded_ip(peer),
-            hybrid: named_group == Some(NamedGroup::X25519MLKEM768),
-        };
-        // Preserve the metadata for every request on this connection.
-        let limits = self.limits;
-        let service = service_fn(|request| async {
-            if domain.is_some_and(|domain| !routing::matches_domain(&request, domain)) {
-                return Ok(proxy::empty(hyper::StatusCode::MISDIRECTED_REQUEST));
-            }
-            proxy::forward(request, upstream, &metadata, limits).await
+        let h2 = tls.alpn_protocol() == Some(b"h2");
+        let context = Arc::new(RequestContext {
+            metadata: proxy::IngressMetadata {
+                peer_ip: forwarded_ip(peer),
+                hybrid: named_group == Some(NamedGroup::X25519MLKEM768),
+            },
+            domain,
+            upstream,
+            limits: self.limits,
+            inflight: Arc::clone(&self.inflight),
         });
-        let mut http = http1::Builder::new();
-        // Once the request is complete, its response has an independent upstream deadline.
-        http.half_close(true)
-            .timer(TokioTimer::new())
-            .header_read_timeout(limits.read_timeout)
-            .max_buf_size(64 * 1024);
-        let io = timeout_stream(tls.into_stream(), limits);
+        let service = service_fn(move |request| {
+            let context = Arc::clone(&context);
+            async move {
+                if context
+                    .domain
+                    .as_deref()
+                    .is_some_and(|domain| !routing::matches_domain(&request, domain))
+                {
+                    return Ok(proxy::empty(hyper::StatusCode::MISDIRECTED_REQUEST));
+                }
+                proxy::forward(
+                    request,
+                    &context.upstream,
+                    &context.metadata,
+                    context.limits,
+                    &context.inflight,
+                )
+                .await
+            }
+        });
+        let io = timeout_stream(tls.into_stream(), self.limits, h2);
         tokio::pin!(io);
-        let connection = http.serve_connection(TokioIo::new(io), service);
-        tokio::pin!(connection);
-        let result = tokio::select! {
-            result = &mut connection => result,
-            _ = drain.started() => {
-                connection.as_mut().graceful_shutdown();
-                connection.await
+        let result = if h2 {
+            let mut http = http2::Builder::new(TokioExecutor::new());
+            http.max_concurrent_streams(self.http.max_streams_per_connection.get())
+                .max_header_list_size(self.http.max_header_bytes.get())
+                .max_send_buf_size(64 * 1024)
+                .timer(TokioTimer::new())
+                .keep_alive_interval(self.limits.read_timeout)
+                .keep_alive_timeout(self.limits.read_timeout);
+            let connection = http.serve_connection(TokioIo::new(io), service);
+            tokio::pin!(connection);
+            tokio::select! {
+                result = &mut connection => result,
+                _ = drain.started() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            }
+        } else {
+            let mut http = http1::Builder::new();
+            http.half_close(true)
+                .timer(TokioTimer::new())
+                .header_read_timeout(self.limits.read_timeout)
+                .max_buf_size(64 * 1024);
+            let connection = http.serve_connection(TokioIo::new(io), service);
+            tokio::pin!(connection);
+            tokio::select! {
+                result = &mut connection => result,
+                _ = drain.started() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
             }
         };
         if let Err(error) = result {
             tracing::debug!(link = "ingress", %peer, %error, "HTTP connection ended with an error");
         }
     }
+}
+
+struct RequestContext {
+    metadata: proxy::IngressMetadata,
+    domain: Option<Arc<str>>,
+    upstream: Arc<Upstream>,
+    limits: GateLimits,
+    inflight: Arc<Semaphore>,
+}
+
+fn http_alpn() -> Vec<Vec<u8>> {
+    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
 }
 
 fn forwarded_ip(peer: SocketAddr) -> HeaderValue {
@@ -205,9 +352,13 @@ fn forwarded_ip(peer: SocketAddr) -> HeaderValue {
     HeaderValue::from_bytes(&buffer[..length]).expect("an IP address is a valid header value")
 }
 
-fn timeout_stream<IO: AsyncRead + AsyncWrite>(io: IO, limits: GateLimits) -> TimeoutStream<IO> {
+fn timeout_stream<IO: AsyncRead + AsyncWrite>(
+    io: IO,
+    limits: GateLimits,
+    h2: bool,
+) -> TimeoutStream<IO> {
     let mut stream = TimeoutStream::new(io);
-    stream.set_read_timeout(Some(limits.read_timeout));
+    stream.set_read_timeout((!h2).then_some(limits.read_timeout));
     stream.set_write_timeout(Some(limits.write_timeout));
     stream
 }

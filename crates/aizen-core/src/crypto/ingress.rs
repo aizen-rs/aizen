@@ -56,6 +56,12 @@ impl HybridServer {
 }
 
 impl IngressTls {
+    /// Advertise ALPN in negotiation preference order.
+    pub fn with_alpn(mut self, protocols: Vec<Vec<u8>>) -> Self {
+        Arc::make_mut(&mut self.config).alpn_protocols = protocols;
+        self
+    }
+
     /// Read the ClientHello before choosing the server configuration.
     pub async fn begin<IO: AsyncRead + AsyncWrite + Unpin>(
         io: IO,
@@ -106,6 +112,10 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> PendingIngress<IO> {
 }
 
 impl<IO> IngressConnection<IO> {
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.0.get_ref().1.alpn_protocol()
+    }
+
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
         self.0.get_ref().1.protocol_version()
     }

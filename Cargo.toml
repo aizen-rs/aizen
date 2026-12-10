@@ -25,8 +25,8 @@ futures-util = "0.3"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 webpki-roots = "1"
-hyper = { version = "1", features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "http2"] }
 tokio-io-timeout = "1.2"
 http-body-util = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -34,3 +34,4 @@ time = "0.3"
 tempfile = "3"
 toml = "0.9"
 http = "1"
+tower-service = "0.3"
