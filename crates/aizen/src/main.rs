@@ -1,22 +1,24 @@
 mod gate;
+mod scan_output;
 mod service;
 mod tunnel;
 
 use std::{
     cell::Cell,
     error::Error,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter},
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
 
-use aizen_scan::{NegotiationPolicy, ScanOptions, ScanOutcome, ScanReport, Scanner, Target};
+use aizen_scan::{NegotiationPolicy, ScanOptions, Scanner, Target};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use futures_util::{stream, StreamExt};
 use rustls::RootCertStore;
 use rustls_pki_types::{pem::PemObject, CertificateDer};
+use scan_output::{Format, ScanOutput};
 use tokio::{
     fs::File,
     io::{AsyncBufReadExt, BufReader},
@@ -88,12 +90,6 @@ impl From<PolicyArg> for NegotiationPolicy {
             PolicyArg::ClassicOnly => Self::ClassicOnly,
         }
     }
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Format {
-    Table,
-    Json,
 }
 
 fn main() -> ExitCode {
@@ -183,34 +179,15 @@ async fn scan(args: ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     let reports = scanner.scan_many(targets);
     futures_util::pin_mut!(reports);
 
-    let mut out = BufWriter::new(io::stdout().lock());
-    match args.format {
-        Format::Json => write!(out, "[")?,
-        Format::Table => writeln!(
-            out,
-            "TARGET\tIP\tTLS\tKEY EXCHANGE\tHYBRID\tCERT TRUST\tRISK\tDETAIL"
-        )?,
-    }
-
+    let mut output = ScanOutput::new(BufWriter::new(io::stdout().lock()), args.format)?;
     let mut first = true;
     let mut missing_hybrid = false;
     while let Some(report) = reports.next().await {
         missing_hybrid |= !report.has_hybrid_evidence();
-        match args.format {
-            Format::Json => {
-                if !first {
-                    writeln!(out, ",")?;
-                }
-                serde_json::to_writer(&mut out, &report)?;
-            }
-            Format::Table => write_row(&mut out, &report)?,
-        }
+        output.write_report(&report)?;
         first = false;
     }
-    if matches!(args.format, Format::Json) {
-        writeln!(out, "]")?;
-    }
-    out.flush()?;
+    output.finish()?;
 
     if first && !input_error.get() {
         eprintln!("aizen: no targets supplied");
@@ -222,40 +199,6 @@ async fn scan(args: ScanArgs) -> Result<ExitCode, Box<dyn Error>> {
     } else {
         ExitCode::SUCCESS
     })
-}
-
-fn write_row(out: &mut impl Write, report: &ScanReport) -> io::Result<()> {
-    let target = &report.target;
-    let ip = report.ip.map_or_else(|| "-".into(), |ip| ip.to_string());
-    match &report.outcome {
-        ScanOutcome::Success {
-            evidence,
-            risk,
-            hybrid_protected,
-            certificate_trust,
-        } => {
-            let group = evidence
-                .named_group()
-                .map_or_else(|| "-".into(), |group| format!("{group:?}"));
-            let version = evidence.protocol_version_name();
-            write!(out, "{target}\t{ip}\t{version}\t{group}\t{hybrid_protected}\t{certificate_trust:?}\t{risk:?}\t")?;
-            if let Some(leaf) = evidence.peer_certificates().first() {
-                write!(out, "{}", leaf.public_key_algorithm())?;
-                if let Some(bits) = leaf.public_key_bits {
-                    write!(out, " {bits}-bit")?;
-                }
-                if let Ok(expiry) = time::OffsetDateTime::from_unix_timestamp(leaf.not_after_unix) {
-                    write!(out, ", expires {}", expiry.date())?;
-                }
-            } else {
-                write!(out, "-")?;
-            }
-            writeln!(out)
-        }
-        ScanOutcome::Failure { error } => {
-            writeln!(out, "{target}\t{ip}\t-\t-\t-\t-\t-\t{error}")
-        }
-    }
 }
 
 fn public_roots() -> RootCertStore {

@@ -1,6 +1,10 @@
 use std::{
     io::Write,
     process::{Command, Output},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use aizen_core::{crypto::server_config, policy::NegotiationPolicy};
@@ -9,6 +13,11 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 async fn endpoint(policy: NegotiationPolicy) -> (String, String) {
+    let (address, pem, _) = counted_endpoint(policy).await;
+    (address, pem)
+}
+
+async fn counted_endpoint(policy: NegotiationPolicy) -> (String, String, Arc<AtomicUsize>) {
     let key = rcgen::KeyPair::generate().unwrap();
     let params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
     let certificate = params.self_signed(&key).unwrap();
@@ -22,13 +31,16 @@ async fn endpoint(policy: NegotiationPolicy) -> (String, String) {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepts);
     tokio::spawn(async move {
         let acceptor = TlsAcceptor::from(config);
         while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::Relaxed);
             let _ = acceptor.accept(socket).await;
         }
     });
-    (address, pem)
+    (address, pem, accepts)
 }
 
 async fn run(args: Vec<String>) -> Output {
@@ -165,4 +177,84 @@ async fn tunnel_cli_exposes_both_modes_and_resource_controls() {
             assert!(help.contains(option), "missing {option}: {help}");
         }
     }
+}
+
+#[tokio::test]
+async fn cbom_uses_one_probe_per_target_and_keeps_diagnostics_off_stdout() {
+    let (hybrid, _, hybrid_accepts) = counted_endpoint(NegotiationPolicy::HybridRequired).await;
+    let (classic, _, classic_accepts) = counted_endpoint(NegotiationPolicy::ClassicOnly).await;
+    let unavailable = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failed = unavailable.local_addr().unwrap().to_string();
+    drop(unavailable);
+    let args = |format: &str| {
+        vec![
+            "scan".into(),
+            hybrid.clone(),
+            classic.clone(),
+            failed.clone(),
+            "--format".into(),
+            format.into(),
+            "--insecure".into(),
+            "--fail-on-vulnerable".into(),
+        ]
+    };
+
+    let json = run(args("json")).await;
+    assert_eq!(json.status.code(), Some(1), "{json:?}");
+    assert_eq!(hybrid_accepts.load(Ordering::Relaxed), 1);
+    assert_eq!(classic_accepts.load(Ordering::Relaxed), 1);
+
+    let cbom = run(args("cbom")).await;
+    assert_eq!(cbom.status.code(), Some(1), "{cbom:?}");
+    assert_eq!(hybrid_accepts.load(Ordering::Relaxed), 2);
+    assert_eq!(classic_accepts.load(Ordering::Relaxed), 2);
+    let stderr = String::from_utf8(cbom.stderr).unwrap();
+    assert!(
+        stderr.contains(&failed) && stderr.contains("TCP connection refused"),
+        "{stderr}"
+    );
+    let bom: serde_json::Value = serde_json::from_slice(&cbom.stdout).unwrap();
+    assert_eq!(bom["bomFormat"], "CycloneDX");
+    assert_eq!(bom["specVersion"], "1.6");
+    let properties = bom["metadata"]["properties"].as_array().unwrap();
+    for (name, value) in [
+        ("aizen:scan:success-count", "2"),
+        ("aizen:scan:failure-count", "1"),
+    ] {
+        assert!(properties
+            .iter()
+            .any(|p| p["name"] == name && p["value"] == value));
+    }
+    let components = bom["components"].as_array().unwrap();
+    assert_eq!(
+        components
+            .iter()
+            .filter(|c| c["cryptoProperties"]["assetType"] == "protocol")
+            .count(),
+        2
+    );
+    assert!(components.iter().any(|c| c["name"] == "X25519MLKEM768"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cbom_output_failure_returns_cli_error() {
+    use std::process::Stdio;
+    let (target, _) = endpoint(NegotiationPolicy::HybridRequired).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aizen"))
+            .args(["scan", &target, "--format", "cbom", "--insecure"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(String::from_utf8(result.stderr)
+        .unwrap()
+        .contains("CBOM I/O failed"));
 }

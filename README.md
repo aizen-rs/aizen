@@ -80,6 +80,7 @@ fn main() {
 ```sh
 aizen scan your-service.example --timeout 5
 aizen scan --file targets.txt --concurrency 16 --format json
+aizen scan --file targets.txt --format cbom > crypto-bom.json
 aizen scan internal.example:8443 --ca-cert private-root.pem --fail-on-vulnerable
 ```
 
@@ -107,6 +108,8 @@ A successful hybrid scan can produce the following fields in its JSON report (ab
 ```
 
 JSON includes both TLS wire identifiers and readable names. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--ca-cert private-root.pem` to verify a privately issued certificate. Use `--insecure` separately to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
+
+Use `--format cbom` to export observed TLS assets as CycloneDX 1.6 JSON. The export uses the same scan data and keeps stdout reserved for the BOM. Failed probes go to stderr and are counted in the BOM metadata. The dependency spool uses an automatically cleaned temporary file capped at 64 MiB.
 
 ## Gateway quickstart
 
