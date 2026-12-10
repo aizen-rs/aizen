@@ -53,7 +53,7 @@ jobs:
           mkdir -p dist "staging/$package"
           install -m 0755 "target/$TARGET/release/aizen" "staging/$package/aizen"
           install -m 0644 README.md LICENSE-MIT LICENSE-APACHE "staging/$package/"
-          tar -czf "dist/$package.tar.gz" -C staging "$package"
+          COPYFILE_DISABLE=1 tar -czf "dist/$package.tar.gz" -C staging "$package"
           cd dist
           shasum -a 256 "$package.tar.gz" > "$package.tar.gz.sha256"
       - uses: actions/upload-artifact@v6
