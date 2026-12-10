@@ -308,3 +308,41 @@ async fn stalled_h2_body_times_out_without_stopping_other_streams() {
     gateway.stop.send(()).unwrap();
     gateway.task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn upstream_socket_limit_rejects_an_extra_http1_connection() {
+    let release = Arc::new(Notify::new());
+    let (origin, roots) = upstream(false, Arc::clone(&release)).await;
+    let gateway = gateway(
+        origin,
+        roots,
+        GateLimits::default(),
+        HttpLimits {
+            max_upstream_connections: NonZeroUsize::MIN,
+            ..HttpLimits::default()
+        },
+    )
+    .await;
+    let tls = gateway.connect(true).await;
+    let (mut tx, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let mut slow = tx
+        .send_request(request("/slow", true))
+        .await
+        .unwrap()
+        .into_body();
+    assert_eq!(
+        slow.frame().await.unwrap().unwrap().into_data().unwrap(),
+        "first"
+    );
+    assert_eq!(
+        tx.send_request(request("/", true)).await.unwrap().status(),
+        503
+    );
+    release.notify_one();
+    assert_eq!(slow.collect().await.unwrap().to_bytes(), "second");
+    gateway.stop.send(()).unwrap();
+    gateway.task.await.unwrap().unwrap();
+}

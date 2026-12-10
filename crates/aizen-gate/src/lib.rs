@@ -1,7 +1,9 @@
-//! Bounded TLS termination and streaming reverse proxy for HTTP/1.1.
+//! Bounded TLS termination and streaming reverse proxy for HTTP/1.1 and HTTP/2.
 
+mod identity;
 mod proxy;
 mod routing;
+pub use identity::{ReloadError, ReloadHandle};
 pub use routing::{TlsIdentity, VirtualHostConfig};
 mod upstream;
 
@@ -104,6 +106,8 @@ impl HttpLimits {
 pub enum GateError {
     #[error("HTTP concurrency limits exceed the supported range")]
     InvalidHttpLimits,
+    #[error("at most {0} virtual hosts may be defined")]
+    TooManyRoutes(usize),
     #[error("at least one virtual host is required")]
     NoRoutes,
     #[error("invalid virtual-host domain {0:?}")]
@@ -211,6 +215,11 @@ impl Gate {
         }
     }
 
+    /// Return a handle for replacing identities on a multi-route listener.
+    pub fn reload_handle(&self) -> Option<ReloadHandle> {
+        self.routing.reload_handle()
+    }
+
     /// Serve until shutdown. Stop accepting immediately and drain HTTP connections
     /// within the configured shutdown timeout.
     pub async fn serve(
@@ -255,12 +264,12 @@ impl Gate {
             },
         };
         let named_group = tls.named_group();
+        let h2 = tls.alpn_protocol() == Some(b"h2");
         tracing::debug!(
-            link = "ingress", %peer, tls_version = ?tls.protocol_version(), ?named_group,
+            link = "ingress", %peer, tls_version = ?tls.protocol_version(), ?named_group, h2,
             handshake_ms = started.elapsed().as_millis() as u64, "TLS handshake accepted"
         );
 
-        let h2 = tls.alpn_protocol() == Some(b"h2");
         let context = Arc::new(RequestContext {
             metadata: proxy::IngressMetadata {
                 peer_ip: forwarded_ip(peer),

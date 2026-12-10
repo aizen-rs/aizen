@@ -29,6 +29,7 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "signal
 webpki-roots.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 rcgen = { workspace = true, features = ["pem"] }
-tokio = { workspace = true, features = ["net", "time"] }
+tokio = { workspace = true, features = ["net", "time", "process"] }
 tokio-rustls.workspace = true

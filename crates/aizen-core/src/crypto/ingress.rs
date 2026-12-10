@@ -38,6 +38,34 @@ pub struct PendingIngress<IO>(StartHandshake<IO>);
 pub struct IngressConnection<IO>(TlsStream<IO>);
 
 impl HybridServer {
+    /// Validate a routed identity and build its TLS configuration.
+    pub fn for_named_ingress(
+        policy: IngressPolicy,
+        name: &str,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<IngressTls, ConfigError> {
+        let leaf = chain
+            .first()
+            .ok_or_else(|| ConfigError::Tls("empty ingress certificate chain".into()))?;
+        let name = rustls_pki_types::ServerName::try_from(name)
+            .map_err(|error| ConfigError::Tls(error.to_string()))?;
+        let parsed =
+            rustls::server::ParsedCertificate::try_from(leaf).map_err(super::config_error)?;
+        rustls::client::verify_server_name(&parsed, &name).map_err(super::config_error)?;
+        for certificate in &chain {
+            let (remaining, parsed) = x509_parser::parse_x509_certificate(certificate.as_ref())
+                .map_err(|_| ConfigError::Tls("invalid ingress certificate DER".into()))?;
+            if !remaining.is_empty() || !parsed.validity().is_valid() {
+                return Err(ConfigError::Tls(
+                    "ingress certificate is outside its validity period or contains trailing data"
+                        .into(),
+                ));
+            }
+        }
+        Self::for_ingress(policy, chain, key)
+    }
+
     /// Configure edge ingress with a server identity and one of the hybrid policies.
     pub fn for_ingress(
         policy: IngressPolicy,

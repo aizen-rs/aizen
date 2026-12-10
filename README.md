@@ -109,7 +109,7 @@ A successful hybrid scan can produce the following fields in its JSON report (ab
 
 JSON includes both TLS wire identifiers and readable names. Here, `772` is TLS 1.3 and `4588` is `X25519MLKEM768`. Certificate evidence includes validity dates and public-key metadata. Use `--ca-cert private-root.pem` to verify a privately issued certificate. Use `--insecure` separately to inspect a self-signed or expired endpoint with an explicit `unverified` trust result. Use `--fail-on-vulnerable` in CI to return exit code 1 for any target without hybrid negotiation evidence.
 
-Use `--format cbom` to export observed TLS assets as CycloneDX 1.6 JSON. The export uses the same scan data and keeps stdout reserved for the BOM. Failed probes go to stderr and are counted in the BOM metadata. The dependency spool uses an automatically cleaned temporary file capped at 64 MiB.
+In v0.2.0, use `--format cbom` to export observed TLS assets as CycloneDX 1.6 JSON. The export uses the same scan data and keeps stdout reserved for the BOM. Failed probes go to stderr and are counted in the BOM metadata. The dependency spool uses an automatically cleaned temporary file capped at 64 MiB.
 
 ## Gateway quickstart
 
@@ -120,7 +120,7 @@ RUST_LOG=aizen_gate=debug aizen gate \
   --upstream http://127.0.0.1:8080 --policy hybrid-required
 ```
 
-The gateway serves HTTP/1.1 over TLS and streams to one upstream origin. Use an `https://` origin for verified classical TLS to the upstream and `--upstream-ca` to add a private CA. With the default `hybrid-preferred` policy, client connections can fall back to classical TLS. Ingress and upstream TLS events are logged separately.
+In v0.2.0, the gateway negotiates HTTP/2 or HTTP/1.1 independently on each TLS link. Plain HTTP upstreams use HTTP/1.1. Use an `https://` origin for verified classical TLS to the upstream and `--upstream-ca` to add a private CA. With the default `hybrid-preferred` policy, client connections can fall back to classical TLS. Ingress and upstream TLS events are logged separately.
 
 ```sh
 aizen gate \
@@ -129,6 +129,35 @@ aizen gate \
   --max-connections 128 --handshake-timeout 5 --read-timeout 30 \
   --write-timeout 30 --shutdown-timeout 15
 ```
+
+### Multiple TLS virtual hosts
+
+In v0.2.0, pass `--config gate.toml` to load exact SNI routes. Certificate and CA paths are relative to the configuration file.
+
+```toml
+[[routes]]
+domain = "api.example.com"
+cert = "api-chain.pem"
+key = "api-key.pem"
+policy = "hybrid-required"
+upstream = "https://api.internal:8443"
+upstream_ca = "internal-ca.pem"
+
+[[routes]]
+domain = "www.example.com"
+cert = "web-chain.pem"
+key = "web-key.pem"
+policy = "hybrid-preferred"
+upstream = "http://127.0.0.1:8080"
+```
+
+```sh
+aizen gate --listen 0.0.0.0:443 --config gate.toml
+```
+
+Each connection stays on the route selected by SNI. A request for a different host receives HTTP 421. On Unix, update the configured certificate and key files, then send `SIGHUP` to this gateway process. The gateway validates and swaps the full identity table in one operation. Existing connections retain their TLS session, and a failed reload leaves the serving table intact. Route policies and upstreams are loaded at startup.
+
+Use `aizen gate --help` for the connection, request, stream and header limits.
 
 ## Tunnel quickstart
 
@@ -155,7 +184,7 @@ Point the application at `127.0.0.1:7000`. The segment between the two Aizen pro
 | Tool | Capability |
 | --- | --- |
 | `scan` | Inspect actual TLS negotiation and certificate evidence across many targets. |
-| `gate` | Terminate hybrid-capable TLS for HTTP/1.1 services. HTTP/2 and multiple routes are planned. |
+| `gate` | Terminate hybrid-capable TLS with exact SNI routing, HTTP/1.1 and HTTP/2, and atomic certificate reloads in v0.2.0. |
 | `tunnel` | Fixed-route user-space TCP forwarding over mutually authenticated hybrid TLS. |
 
 Run `aizen scan --help`, `aizen gate --help`, or `aizen tunnel client --help` and `aizen tunnel server --help` for command options and defaults.

@@ -465,3 +465,112 @@ async fn sni_routes_bind_certificate_policy_and_upstream() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn identity_replacement_is_atomic_and_existing_connection_stays_routed() {
+    let mut routes = Vec::new();
+    let mut replacements = Vec::new();
+    let mut invalid_replacements = Vec::new();
+    let mut roots = RootCertStore::empty();
+    let mut original_der = Vec::new();
+    let mut updated_der = Vec::new();
+    for domain in ["a.example", "b.example"] {
+        let (chain, key, trust) = identity_for(domain);
+        original_der.push(chain[0].clone());
+        roots.extend(trust.roots);
+        let (new_chain, new_key, trust) = identity_for(domain);
+        updated_der.push(new_chain[0].clone());
+        roots.extend(trust.roots);
+        let wrong_key = if domain == "b.example" {
+            identity_for(domain).1
+        } else {
+            new_key.clone_key()
+        };
+        invalid_replacements.push((
+            domain.into(),
+            TlsIdentity {
+                chain: new_chain.clone(),
+                key: wrong_key,
+            },
+        ));
+        replacements.push((
+            domain.into(),
+            TlsIdentity {
+                chain: new_chain,
+                key: new_key,
+            },
+        ));
+        routes.push(VirtualHostConfig {
+            domain: domain.into(),
+            identity: TlsIdentity { chain, key },
+            policy: IngressPolicy::HybridRequired,
+            upstream: named_backend(domain).await,
+            upstream_roots: RootCertStore::empty(),
+        });
+    }
+    let gate = Gate::from_routes(routes, GateLimits::default())
+        .await
+        .unwrap();
+    let reload = gate.reload_handle().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(gate.serve(listener, async {
+        let _ = stopped.await;
+    }));
+    let connector =
+        TlsConnector::from(client_config(NegotiationPolicy::HybridRequired, roots).unwrap());
+    let connect = |name: &'static str| async {
+        let stream = TcpStream::connect(address).await.unwrap();
+        connector
+            .connect(name.try_into().unwrap(), stream)
+            .await
+            .unwrap()
+    };
+
+    let old = connect("a.example").await;
+    assert_eq!(
+        old.get_ref().1.peer_certificates().unwrap()[0],
+        original_der[0]
+    );
+    assert!(matches!(
+        reload.reload_identities(invalid_replacements),
+        Err(aizen_gate::ReloadError::Identity { domain, .. }) if domain == "b.example"
+    ));
+    for (index, domain) in ["a.example", "b.example"].into_iter().enumerate() {
+        let current = connect(domain).await;
+        assert_eq!(
+            current.get_ref().1.peer_certificates().unwrap()[0],
+            original_der[index]
+        );
+    }
+
+    reload.reload_identities(replacements).unwrap();
+    for (index, domain) in ["a.example", "b.example"].into_iter().enumerate() {
+        let current = connect(domain).await;
+        assert_eq!(
+            current.get_ref().1.peer_certificates().unwrap()[0],
+            updated_der[index]
+        );
+    }
+    let (mut sender, driver) = http1::handshake::<_, Full<Bytes>>(TokioIo::new(old))
+        .await
+        .unwrap();
+    tokio::spawn(driver);
+    let reply = sender
+        .send_request(
+            Request::builder()
+                .uri("/")
+                .header("host", "a.example")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.into_body().collect().await.unwrap().to_bytes(),
+        "a.example"
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}

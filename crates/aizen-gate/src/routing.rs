@@ -14,7 +14,11 @@ use rustls::RootCertStore;
 use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer};
 use tokio::{net::TcpStream, sync::Semaphore};
 
-use crate::{upstream::Upstream, GateError, GateLimits, HttpLimits};
+use crate::{
+    identity::{IdentityStore, ReloadHandle},
+    upstream::Upstream,
+    GateError, GateLimits, HttpLimits,
+};
 
 /// Server identity material consumed when constructing a virtual host.
 pub struct TlsIdentity {
@@ -40,7 +44,10 @@ pub(crate) struct Route {
 #[derive(Debug)]
 pub(crate) enum Routing {
     Single(Box<Route>),
-    Sni(HashMap<Arc<str>, Route>),
+    Sni {
+        upstreams: HashMap<Arc<str>, Arc<Upstream>>,
+        identities: Arc<IdentityStore>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,7 +68,13 @@ impl Routing {
         if configs.is_empty() {
             return Err(GateError::NoRoutes);
         }
-        let mut routes = HashMap::with_capacity(configs.len());
+        const MAX_VIRTUAL_HOSTS: usize = 256;
+        if configs.len() > MAX_VIRTUAL_HOSTS {
+            return Err(GateError::TooManyRoutes(MAX_VIRTUAL_HOSTS));
+        }
+        let mut upstreams = HashMap::with_capacity(configs.len());
+        let mut policies = HashMap::with_capacity(configs.len());
+        let mut identities = HashMap::with_capacity(configs.len());
         for config in configs {
             let name = normalized_name(&config.domain);
             if name.parse::<std::net::IpAddr>().is_ok()
@@ -70,11 +83,12 @@ impl Routing {
             {
                 return Err(GateError::InvalidDomain(config.domain));
             }
-            let Entry::Vacant(entry) = routes.entry(Arc::from(name.as_ref())) else {
+            let Entry::Vacant(entry) = upstreams.entry(Arc::from(name.as_ref())) else {
                 return Err(GateError::DuplicateDomain(config.domain));
             };
-            let ingress = HybridServer::for_ingress(
+            let ingress = HybridServer::for_named_ingress(
                 config.policy,
+                name.as_ref(),
                 config.identity.chain,
                 config.identity.key,
             )?
@@ -87,12 +101,21 @@ impl Routing {
                 Arc::clone(&global_connections),
             )
             .await?;
-            entry.insert(Route {
-                ingress,
-                upstream: Arc::new(upstream),
-            });
+            policies.insert(Arc::clone(entry.key()), config.policy);
+            identities.insert(Arc::clone(entry.key()), Arc::new(ingress));
+            entry.insert(Arc::new(upstream));
         }
-        Ok(Self::Sni(routes))
+        Ok(Self::Sni {
+            upstreams,
+            identities: Arc::new(IdentityStore::new(policies, identities)),
+        })
+    }
+
+    pub(crate) fn reload_handle(&self) -> Option<ReloadHandle> {
+        match self {
+            Self::Single(_) => None,
+            Self::Sni { identities, .. } => Some(ReloadHandle::new(Arc::clone(identities))),
+        }
     }
 
     pub(crate) async fn accept(
@@ -112,7 +135,10 @@ impl Routing {
                 None,
                 Arc::clone(&route.upstream),
             )),
-            Self::Sni(routes) => {
+            Self::Sni {
+                upstreams,
+                identities,
+            } => {
                 let hello = IngressTls::begin(socket).await?;
                 let client_hello = hello.client_hello();
                 let name = normalized_name(
@@ -120,11 +146,12 @@ impl Routing {
                         .server_name()
                         .ok_or(IngressError::UnknownName)?,
                 );
-                let (name, route) = routes
+                let (name, upstream) = upstreams
                     .get_key_value(name.as_ref())
                     .ok_or(IngressError::UnknownName)?;
-                let tls = hello.accept(&route.ingress).await?;
-                Ok((tls, Some(Arc::clone(name)), Arc::clone(&route.upstream)))
+                let ingress = identities.get(name).ok_or(IngressError::UnknownName)?;
+                let tls = hello.accept(&ingress).await?;
+                Ok((tls, Some(Arc::clone(name)), Arc::clone(upstream)))
             }
         }
     }
@@ -163,7 +190,7 @@ fn matches_authority(authority: &Authority, domain: &str) -> bool {
             .eq_ignore_ascii_case(domain)
 }
 
-fn normalized_name(name: &str) -> Cow<'_, str> {
+pub(crate) fn normalized_name(name: &str) -> Cow<'_, str> {
     let name = name.strip_suffix('.').unwrap_or(name);
     if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(name.to_ascii_lowercase())

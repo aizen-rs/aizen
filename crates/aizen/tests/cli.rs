@@ -258,3 +258,122 @@ async fn cbom_output_failure_returns_cli_error() {
         .unwrap()
         .contains("CBOM I/O failed"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gate_sighup_reloads_valid_pem_and_keeps_old_identity_on_failure() {
+    use aizen_core::crypto::client_config;
+    use std::{net::SocketAddr, process::Stdio, time::Duration};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::TcpStream,
+        process::Command,
+    };
+    use tokio_rustls::TlsConnector;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cert_file = dir.path().join("cert.pem");
+    let key_file = dir.path().join("key.pem");
+    let config_file = dir.path().join("gate.toml");
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::fs::write(&config_file, format!(
+        "[[routes]]\ndomain = \"gate.example\"\ncert = \"cert.pem\"\nkey = \"key.pem\"\npolicy = \"hybrid-required\"\nupstream = \"http://{}\"\n",
+        target.local_addr().unwrap()
+    )).unwrap();
+
+    let make_identity = || {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["gate.example".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (cert, key.serialize_pem())
+    };
+    let (old_cert, old_key) = make_identity();
+    let (new_cert, new_key) = make_identity();
+    std::fs::write(&cert_file, old_cert.pem()).unwrap();
+    std::fs::write(&key_file, old_key).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aizen"))
+        .args(["gate", "--listen", "127.0.0.1:0", "--config"])
+        .arg(&config_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap().to_string();
+    let mut diagnostics = BufReader::new(child.stderr.take().unwrap()).lines();
+    let listen = tokio::time::timeout(Duration::from_secs(5), diagnostics.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let address: SocketAddr = listen
+        .strip_prefix("aizen gate listening on ")
+        .expect(&listen)
+        .parse()
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in [&old_cert, &new_cert] {
+        roots.add(cert.der().clone()).unwrap();
+    }
+    let connector =
+        TlsConnector::from(client_config(NegotiationPolicy::HybridRequired, roots).unwrap());
+    let connect = || async {
+        let stream = TcpStream::connect(address).await.unwrap();
+        connector
+            .connect("gate.example".try_into().unwrap(), stream)
+            .await
+            .unwrap()
+    };
+    let peer_cert = |tls: &tokio_rustls::client::TlsStream<TcpStream>| {
+        tls.get_ref().1.peer_certificates().unwrap()[0].clone()
+    };
+    assert_eq!(peer_cert(&connect().await), *old_cert.der());
+
+    std::fs::write(&cert_file, new_cert.pem()).unwrap();
+    assert!(Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let rejected = tokio::time::timeout(Duration::from_secs(5), diagnostics.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        rejected.contains("TLS identity reload rejected"),
+        "{rejected}"
+    );
+    assert_eq!(peer_cert(&connect().await), *old_cert.der());
+
+    std::fs::write(&key_file, new_key).unwrap();
+    assert!(Command::new("kill")
+        .args(["-HUP", &pid])
+        .status()
+        .await
+        .unwrap()
+        .success());
+    let accepted = tokio::time::timeout(Duration::from_secs(5), diagnostics.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(accepted.contains("TLS identities reloaded"), "{accepted}");
+    assert_eq!(peer_cert(&connect().await), *new_cert.der());
+
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .await
+        .unwrap()
+        .success());
+    assert!(tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}

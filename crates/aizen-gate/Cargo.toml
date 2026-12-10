@@ -12,6 +12,7 @@ categories = ["cryptography", "network-programming"]
 
 [dependencies]
 aizen-core = { path = "../aizen-core", version = "0.1.0" }
+arc-swap.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 thiserror.workspace = true

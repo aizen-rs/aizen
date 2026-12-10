@@ -2,7 +2,7 @@ use std::{
     error::Error,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -104,26 +104,46 @@ struct RouteFile {
     policy: Policy,
 }
 
-fn load_routes(path: &std::path::Path) -> Result<Vec<VirtualHostConfig>, Box<dyn Error>> {
+struct IdentityFiles {
+    domain: String,
+    cert: PathBuf,
+    key: PathBuf,
+}
+
+impl IdentityFiles {
+    fn load(&self) -> Result<TlsIdentity, Box<dyn Error>> {
+        let (chain, key) = identity(&self.cert, &self.key)?;
+        Ok(TlsIdentity { chain, key })
+    }
+}
+
+fn load_routes(
+    path: &Path,
+) -> Result<(Vec<VirtualHostConfig>, Vec<IdentityFiles>), Box<dyn Error>> {
     let file: ConfigFile = toml::from_str(&std::fs::read_to_string(path)?)?;
-    let directory = path.parent().unwrap_or(std::path::Path::new("."));
-    file.routes
-        .into_iter()
-        .map(|route| {
-            let (chain, key) = identity(&directory.join(route.cert), &directory.join(route.key))?;
-            let mut roots = crate::public_roots();
-            if let Some(ca) = route.upstream_ca {
-                crate::add_pem_roots(&mut roots, &directory.join(ca))?;
-            }
-            Ok(VirtualHostConfig {
-                domain: route.domain,
-                identity: TlsIdentity { chain, key },
-                policy: route.policy.into(),
-                upstream: route.upstream.parse()?,
-                upstream_roots: roots,
-            })
-        })
-        .collect()
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut configs = Vec::with_capacity(file.routes.len());
+    let mut files = Vec::with_capacity(file.routes.len());
+    for route in file.routes {
+        let paths = IdentityFiles {
+            domain: route.domain,
+            cert: directory.join(route.cert),
+            key: directory.join(route.key),
+        };
+        let mut roots = crate::public_roots();
+        if let Some(ca) = route.upstream_ca {
+            crate::add_pem_roots(&mut roots, &directory.join(ca))?;
+        }
+        configs.push(VirtualHostConfig {
+            domain: paths.domain.clone(),
+            identity: paths.load()?,
+            policy: route.policy.into(),
+            upstream: route.upstream.parse()?,
+            upstream_roots: roots,
+        });
+        files.push(paths);
+    }
+    Ok((configs, files))
 }
 
 pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
@@ -142,8 +162,12 @@ pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
         max_streams_per_connection: args.max_streams_per_connection,
         max_header_bytes: args.max_header_bytes,
     };
-    let gate = if let Some(path) = args.config {
-        Gate::from_routes_with_http_limits(load_routes(&path)?, limits, http).await?
+    let (gate, files) = if let Some(path) = args.config {
+        let (routes, files) = load_routes(&path)?;
+        (
+            Gate::from_routes_with_http_limits(routes, limits, http).await?,
+            files,
+        )
     } else {
         let (chain, key) = identity(
             args.cert.as_deref().ok_or("missing --cert")?,
@@ -154,18 +178,73 @@ pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
             crate::add_pem_roots(&mut roots, &ca)?;
         }
         let ingress = HybridServer::for_ingress(args.policy.into(), chain, key)?;
-        Gate::with_http_limits(
-            ingress,
-            args.upstream.ok_or("missing --upstream")?,
-            roots,
-            limits,
-            http,
+        (
+            Gate::with_http_limits(
+                ingress,
+                args.upstream.ok_or("missing --upstream")?,
+                roots,
+                limits,
+                http,
+            )
+            .await?,
+            Vec::new(),
         )
-        .await?
     };
     let listener = TcpListener::bind(args.listen).await?;
     let shutdown = shutdown_signal()?;
+    #[cfg(unix)]
+    if let Some(handle) = gate.reload_handle() {
+        return serve_with_reload(gate, listener, shutdown, handle, files).await;
+    }
+    #[cfg(not(unix))]
+    drop(files);
     eprintln!("aizen gate listening on {}", listener.local_addr()?);
     gate.serve(listener, shutdown).await?;
     Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_with_reload(
+    gate: Gate,
+    listener: TcpListener,
+    shutdown: impl std::future::Future<Output = ()>,
+    handle: aizen_gate::ReloadHandle,
+    files: Vec<IdentityFiles>,
+) -> Result<(), Box<dyn Error>> {
+    use std::sync::Arc;
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let mut hangup = signal(SignalKind::hangup())?;
+    let files = Arc::new(files);
+    eprintln!("aizen gate listening on {}", listener.local_addr()?);
+    let server = gate.serve(listener, shutdown);
+    tokio::pin!(server);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut server => return result.map_err(Into::into),
+            Some(()) = hangup.recv() => {
+                let files = Arc::clone(&files);
+                let handle = handle.clone();
+                let mut worker = tokio::task::spawn_blocking(move || {
+                    let identities = files.iter().map(|file| {
+                        file.load().map(|identity| (file.domain.clone(), identity))
+                            .map_err(|error| format!("{}: {error}", file.domain))
+                    }).collect::<Result<Vec<_>, _>>()?;
+                    handle.reload_identities(identities).map_err(|error| error.to_string())
+                });
+                // Keep the listener live while one candidate is being validated.
+                let result = tokio::select! {
+                    biased;
+                    result = &mut server => return result.map_err(Into::into),
+                    result = &mut worker => result,
+                };
+                match result {
+                    Ok(Ok(())) => eprintln!("aizen gate: TLS identities reloaded"),
+                    Ok(Err(error)) => eprintln!("aizen gate: TLS identity reload rejected: {error}"),
+                    Err(error) => eprintln!("aizen gate: TLS reload worker failed: {error}"),
+                }
+            }
+        }
+    }
 }
