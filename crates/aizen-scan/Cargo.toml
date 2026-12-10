@@ -2,10 +2,11 @@
 name = "aizen-scan"
 version.workspace = true
 edition = "2021"
-description = "Bounded asynchronous TLS probes and evidence reports"
+description = "Concurrent post-quantum TLS scanner with certificate evidence and risk reports"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aizen-rs/aizen"
 homepage = "https://aizen-rs.dev"
+readme = "../../README.md"
 keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["cryptography", "network-programming"]
 

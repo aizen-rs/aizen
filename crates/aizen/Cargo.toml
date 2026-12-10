@@ -2,12 +2,13 @@
 name = "aizen"
 version.workspace = true
 edition = "2021"
-description = "Aizen command-line tools for post-quantum TLS"
+description = "Unified CLI for post-quantum TLS scanning, reverse proxying, and mTLS tunneling"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aizen-rs/aizen"
 homepage = "https://aizen-rs.dev"
+readme = "../../README.md"
 keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
-categories = ["cryptography", "network-programming"]
+categories = ["command-line-utilities", "cryptography", "network-programming"]
 
 [dependencies]
 time.workspace = true

@@ -1,5 +1,9 @@
 # Aizen
 
+[![CI](https://github.com/aizen-rs/aizen/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aizen-rs/aizen/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/aizen)](https://crates.io/crates/aizen)
+[![GitHub Release](https://img.shields.io/github/v/release/aizen-rs/aizen)](https://github.com/aizen-rs/aizen/releases/latest)
+
 Aizen is Rust infrastructure for deploying and measuring post-quantum TLS on existing systems. It is designed for production use, with reusable libraries, explicit TLS policies, and bounded network work. Build from source with a recent stable Rust toolchain.
 
 ## Architecture
@@ -18,13 +22,65 @@ flowchart LR
 
 `aizen-core` uses rustls with AWS-LC. Aizen records the negotiated TLS parameters as evidence and applies risk policy separately. The gateway terminates client TLS and opens a separate connection to the upstream.
 
+## Installation
+
+### Prebuilt binaries
+
+Download the archive and its SHA-256 checksum from [GitHub Releases](https://github.com/aizen-rs/aizen/releases). Choose the target for your machine.
+
+| Platform | Target |
+| --- | --- |
+| macOS Apple Silicon | `aarch64-apple-darwin` |
+| Linux x86-64 | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | `aarch64-unknown-linux-gnu` |
+
+For example, on macOS Apple Silicon:
+
+```sh
+version=v0.1.0
+target=aarch64-apple-darwin
+package="aizen-${version}-${target}"
+base_url="https://github.com/aizen-rs/aizen/releases/download/${version}"
+curl -fLO "${base_url}/${package}.tar.gz"
+curl -fLO "${base_url}/${package}.tar.gz.sha256"
+shasum -a 256 -c "${package}.tar.gz.sha256" &&
+  tar -xzf "${package}.tar.gz" &&
+  install -d "$HOME/.local/bin" &&
+  install -m 0755 "${package}/aizen" "$HOME/.local/bin/aizen"
+```
+
+Add `$HOME/.local/bin` to your `PATH` if needed, then run `aizen --version`.
+
+### Cargo
+
+Once version `0.1.0` is available on crates.io, install the CLI with:
+
+```sh
+cargo install aizen --version 0.1.0 --locked
+```
+
+To install from a checkout of this repository, run `cargo install --path crates/aizen --locked`.
+
+### Use `aizen-core` as a library
+
+Add the crate with `cargo add aizen-core@0.1.0`. The following example lists the key exchange groups offered under the hybrid-preferred policy.
+
+```rust
+use aizen_core::{crypto::key_exchange_groups, policy::NegotiationPolicy};
+
+fn main() {
+    for group in key_exchange_groups(NegotiationPolicy::HybridPreferred) {
+        println!("{group:?}");
+    }
+}
+```
+
 ## Quickstart
 
 ```sh
-cargo build --release --locked -p aizen
-./target/release/aizen scan your-service.example --timeout 5
-./target/release/aizen scan --file targets.txt --concurrency 16 --format json
-./target/release/aizen scan internal.example:8443 --ca-cert private-root.pem --fail-on-vulnerable
+aizen scan your-service.example --timeout 5
+aizen scan --file targets.txt --concurrency 16 --format json
+aizen scan internal.example:8443 --ca-cert private-root.pem --fail-on-vulnerable
 ```
 
 A successful hybrid scan can produce the following fields in its JSON report (abridged):
@@ -55,7 +111,7 @@ JSON includes both TLS wire identifiers and readable names. Here, `772` is TLS 1
 ## Gateway quickstart
 
 ```sh
-RUST_LOG=aizen_gate=debug ./target/release/aizen gate \
+RUST_LOG=aizen_gate=debug aizen gate \
   --listen 127.0.0.1:8443 \
   --cert server-chain.pem --key server-key.pem \
   --upstream http://127.0.0.1:8080 --policy hybrid-required
@@ -64,7 +120,7 @@ RUST_LOG=aizen_gate=debug ./target/release/aizen gate \
 The gateway serves HTTP/1.1 over TLS and streams to one upstream origin. Use an `https://` origin for verified classical TLS to the upstream and `--upstream-ca` to add a private CA. With the default `hybrid-preferred` policy, client connections can fall back to classical TLS. Ingress and upstream TLS events are logged separately.
 
 ```sh
-./target/release/aizen gate \
+aizen gate \
   --listen 127.0.0.1:8443 --cert server-chain.pem --key server-key.pem \
   --upstream https://backend.example:8443 --upstream-ca backend-root.pem \
   --max-connections 128 --handshake-timeout 5 --read-timeout 30 \
@@ -76,7 +132,7 @@ The gateway serves HTTP/1.1 over TLS and streams to one upstream origin. Use an 
 Run the server next to the TCP target. Its trust bundle authenticates tunnel clients.
 
 ```sh
-./target/release/aizen tunnel server \
+aizen tunnel server \
   --listen 0.0.0.0:9443 --target 127.0.0.1:5432 \
   --cert server-chain.pem --key server-key.pem --ca-cert client-ca.pem
 ```
@@ -84,7 +140,7 @@ Run the server next to the TCP target. Its trust bundle authenticates tunnel cli
 Run the client next to the application. Its trust bundle authenticates the server. The server certificate must cover the hostname in `--remote` or the name supplied with `--server-name`.
 
 ```sh
-./target/release/aizen tunnel client \
+aizen tunnel client \
   --listen 127.0.0.1:7000 --remote tunnel.example.com:9443 \
   --cert client-chain.pem --key client-key.pem --ca-cert server-ca.pem
 ```

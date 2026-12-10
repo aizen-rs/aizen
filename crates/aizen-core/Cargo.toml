@@ -2,10 +2,11 @@
 name = "aizen-core"
 version.workspace = true
 edition = "2021"
-description = "Reusable TLS policy, handshake evidence, and risk assessment for Aizen."
+description = "Shared post-quantum TLS policy, handshake evidence, and risk assessment"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/aizen-rs/aizen"
 homepage = "https://aizen-rs.dev"
+readme = "../../README.md"
 keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["cryptography", "network-programming"]
 
