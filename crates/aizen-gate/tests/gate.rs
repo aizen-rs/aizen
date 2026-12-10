@@ -4,7 +4,7 @@ use aizen_core::{
     crypto::{client_config, server_config, HybridServer, IngressPolicy},
     policy::NegotiationPolicy,
 };
-use aizen_gate::{Gate, GateLimits};
+use aizen_gate::{Gate, GateLimits, TlsIdentity, VirtualHostConfig};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Bytes, client::conn::http1, service::service_fn, Request, Response};
 use hyper_util::rt::TokioIo;
@@ -21,8 +21,18 @@ fn identity() -> (
     PrivateKeyDer<'static>,
     RootCertStore,
 ) {
+    identity_for("127.0.0.1")
+}
+
+fn identity_for(
+    name: &str,
+) -> (
+    Vec<CertificateDer<'static>>,
+    PrivateKeyDer<'static>,
+    RootCertStore,
+) {
     let key = rcgen::KeyPair::generate().unwrap();
-    let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+    let certificate = rcgen::CertificateParams::new(vec![name.into()])
         .unwrap()
         .self_signed(&key)
         .unwrap()
@@ -357,4 +367,101 @@ async fn preferred_falls_back_and_stalled_upstream_returns_gateway_timeout() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
     driver.await.unwrap().unwrap();
+}
+
+async fn named_backend(body: &'static str) -> hyper::Uri {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(socket),
+                        service_fn(|_| async {
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                                body.as_bytes(),
+                            ))))
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    upstream
+}
+
+#[tokio::test]
+async fn sni_routes_bind_certificate_policy_and_upstream() {
+    let mut configs = Vec::new();
+    let mut roots = RootCertStore::empty();
+    for (domain, policy) in [
+        ("hybrid.example", IngressPolicy::HybridRequired),
+        ("classic.example", IngressPolicy::HybridPreferred),
+    ] {
+        let (chain, key, root) = identity_for(domain);
+        roots.extend(root.roots);
+        configs.push(VirtualHostConfig {
+            domain: domain.into(),
+            identity: TlsIdentity { chain, key },
+            policy,
+            upstream: named_backend(domain).await,
+            upstream_roots: RootCertStore::empty(),
+        });
+    }
+    let gate = Gate::from_routes(configs, GateLimits::default())
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(gate.serve(listener, async {
+        let _ = stopped.await;
+    }));
+
+    for (domain, policy) in [
+        ("hybrid.example", NegotiationPolicy::HybridRequired),
+        ("classic.example", NegotiationPolicy::ClassicOnly),
+    ] {
+        let connector = TlsConnector::from(client_config(policy, roots.clone()).unwrap());
+        let socket = TcpStream::connect(address).await.unwrap();
+        let tls = connector
+            .connect(domain.try_into().unwrap(), socket)
+            .await
+            .unwrap();
+        let (mut sender, driver) = http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(driver);
+        for (host, status) in [(domain, 200), ("other.example", 421)] {
+            let response = sender
+                .send_request(
+                    Request::builder()
+                        .uri("/")
+                        .header("host", host)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            if status == 200 {
+                assert_eq!(body, domain);
+            }
+        }
+    }
+    let classical =
+        TlsConnector::from(client_config(NegotiationPolicy::ClassicOnly, roots).unwrap());
+    for rejected in ["hybrid.example", "unknown.example", "127.0.0.1"] {
+        let socket = TcpStream::connect(address).await.unwrap();
+        assert!(classical
+            .connect(rejected.try_into().unwrap(), socket)
+            .await
+            .is_err());
+    }
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }

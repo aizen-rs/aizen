@@ -1,0 +1,153 @@
+use std::{
+    borrow::Cow,
+    collections::{hash_map::Entry, HashMap},
+};
+
+use aizen_core::{
+    crypto::{HybridServer, IngressConnection, IngressPolicy, IngressTls},
+    error::ProbeError,
+};
+use http::uri::Authority;
+use hyper::{body::Incoming, header, Request, Uri, Version};
+use rustls::RootCertStore;
+use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer};
+use tokio::net::TcpStream;
+
+use crate::{upstream::Upstream, GateError, GateLimits};
+
+/// Server identity material consumed when constructing a virtual host.
+pub struct TlsIdentity {
+    pub chain: Vec<CertificateDer<'static>>,
+    pub key: PrivateKeyDer<'static>,
+}
+
+/// An exact SNI route with its own TLS policy and upstream trust roots.
+pub struct VirtualHostConfig {
+    pub domain: String,
+    pub identity: TlsIdentity,
+    pub policy: IngressPolicy,
+    pub upstream: Uri,
+    pub upstream_roots: RootCertStore,
+}
+
+#[derive(Debug)]
+pub(crate) struct Route {
+    pub(crate) ingress: IngressTls,
+    pub(crate) upstream: Upstream,
+}
+
+#[derive(Debug)]
+pub(crate) enum Routing {
+    Single(Box<Route>),
+    Sni(HashMap<String, Route>),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum IngressError {
+    #[error("no configured route matches the client SNI")]
+    UnknownName,
+    #[error(transparent)]
+    Tls(#[from] ProbeError),
+}
+
+impl Routing {
+    pub(crate) async fn build(
+        configs: Vec<VirtualHostConfig>,
+        limits: GateLimits,
+    ) -> Result<Self, GateError> {
+        if configs.is_empty() {
+            return Err(GateError::NoRoutes);
+        }
+        let mut routes = HashMap::with_capacity(configs.len());
+        for config in configs {
+            let name = normalized_name(&config.domain);
+            if name.parse::<std::net::IpAddr>().is_ok()
+                || name.contains('_')
+                || DnsName::try_from(name.as_ref()).is_err()
+            {
+                return Err(GateError::InvalidDomain(config.domain));
+            }
+            let Entry::Vacant(entry) = routes.entry(name.into_owned()) else {
+                return Err(GateError::DuplicateDomain(config.domain));
+            };
+            let ingress = HybridServer::for_ingress(
+                config.policy,
+                config.identity.chain,
+                config.identity.key,
+            )?;
+            let upstream = Upstream::new(
+                config.upstream,
+                config.upstream_roots,
+                limits.handshake_timeout,
+            )
+            .await?;
+            entry.insert(Route { ingress, upstream });
+        }
+        Ok(Self::Sni(routes))
+    }
+
+    pub(crate) async fn accept(
+        &self,
+        socket: TcpStream,
+    ) -> Result<(IngressConnection<TcpStream>, Option<&str>, &Upstream), IngressError> {
+        match self {
+            Self::Single(route) => Ok((route.ingress.accept(socket).await?, None, &route.upstream)),
+            Self::Sni(routes) => {
+                let hello = IngressTls::begin(socket).await?;
+                let client_hello = hello.client_hello();
+                let name = normalized_name(
+                    client_hello
+                        .server_name()
+                        .ok_or(IngressError::UnknownName)?,
+                );
+                let (name, route) = routes
+                    .get_key_value(name.as_ref())
+                    .ok_or(IngressError::UnknownName)?;
+                let tls = hello.accept(&route.ingress).await?;
+                Ok((tls, Some(name), &route.upstream))
+            }
+        }
+    }
+}
+
+/// Compare the request authority with its connection's assigned host.
+pub(crate) fn matches_domain(request: &Request<Incoming>, domain: &str) -> bool {
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let header_host = hosts.next();
+    if hosts.next().is_some() {
+        return false;
+    }
+    let header_matches = header_host.is_none_or(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<Authority>().ok())
+            .is_some_and(|authority| matches_authority(&authority, domain))
+    });
+    if !header_matches {
+        return false;
+    }
+    match request.uri().authority() {
+        Some(authority) => matches_authority(authority, domain),
+        None => request.version() != Version::HTTP_2 && header_host.is_some(),
+    }
+}
+
+fn matches_authority(authority: &Authority, domain: &str) -> bool {
+    let host = authority.host();
+    !authority.as_str().contains('@')
+        && (authority.as_str() == host || authority.port_u16().is_some())
+        && host
+            .strip_suffix('.')
+            .unwrap_or(host)
+            .eq_ignore_ascii_case(domain)
+}
+
+fn normalized_name(name: &str) -> Cow<'_, str> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    }
+}

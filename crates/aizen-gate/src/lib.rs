@@ -1,6 +1,8 @@
 //! Bounded TLS termination and streaming reverse proxy for HTTP/1.1.
 
 mod proxy;
+mod routing;
+pub use routing::{TlsIdentity, VirtualHostConfig};
 mod upstream;
 
 use std::{
@@ -28,6 +30,7 @@ use tokio::{
 };
 use tokio_io_timeout::TimeoutStream;
 
+use routing::{Route, Routing};
 use upstream::Upstream;
 
 /// Bounds for an ingress listener. I/O timeouts measure stalled operations.
@@ -55,6 +58,12 @@ impl Default for GateLimits {
 /// Gateway startup and listener failures.
 #[derive(Debug, Error)]
 pub enum GateError {
+    #[error("at least one virtual host is required")]
+    NoRoutes,
+    #[error("invalid virtual-host domain {0:?}")]
+    InvalidDomain(String),
+    #[error("duplicate virtual-host domain {0:?}")]
+    DuplicateDomain(String),
     #[error("upstream must be an http:// or https:// origin with a host and optional port")]
     InvalidUpstream,
     #[error("upstream address resolution timed out")]
@@ -72,8 +81,7 @@ pub enum GateError {
 /// One listener configuration and a fixed upstream route, prepared before serving.
 #[derive(Debug)]
 pub struct Gate {
-    ingress: IngressTls,
-    upstream: Upstream,
+    routing: Routing,
     limits: GateLimits,
 }
 
@@ -86,8 +94,21 @@ impl Gate {
         limits: GateLimits,
     ) -> Result<Self, GateError> {
         Ok(Self {
-            ingress,
-            upstream: Upstream::new(upstream, upstream_roots, limits.handshake_timeout).await?,
+            routing: Routing::Single(Box::new(Route {
+                ingress,
+                upstream: Upstream::new(upstream, upstream_roots, limits.handshake_timeout).await?,
+            })),
+            limits,
+        })
+    }
+
+    /// Prepare exact-name virtual hosts before accepting traffic.
+    pub async fn from_routes(
+        routes: Vec<VirtualHostConfig>,
+        limits: GateLimits,
+    ) -> Result<Self, GateError> {
+        Ok(Self {
+            routing: Routing::build(routes, limits).await?,
             limits,
         })
     }
@@ -120,10 +141,10 @@ impl Gate {
     ) {
         let _ = socket.set_nodelay(true);
         let started = tokio::time::Instant::now();
-        let tls = tokio::select! {
+        let (tls, domain, upstream) = tokio::select! {
             biased;
             _ = drain.started() => return,
-            result = timeout(self.limits.handshake_timeout, self.ingress.accept(socket)) => match result {
+            result = timeout(self.limits.handshake_timeout, self.routing.accept(socket)) => match result {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(error)) => {
                     tracing::debug!(link = "ingress", %peer, %error, "TLS handshake rejected");
@@ -146,9 +167,13 @@ impl Gate {
             hybrid: named_group == Some(NamedGroup::X25519MLKEM768),
         };
         // Preserve the metadata for every request on this connection.
-        let upstream = &self.upstream;
         let limits = self.limits;
-        let service = service_fn(|request| proxy::forward(request, upstream, &metadata, limits));
+        let service = service_fn(|request| async {
+            if domain.is_some_and(|domain| !routing::matches_domain(&request, domain)) {
+                return Ok(proxy::empty(hyper::StatusCode::MISDIRECTED_REQUEST));
+            }
+            proxy::forward(request, upstream, &metadata, limits).await
+        });
         let mut http = http1::Builder::new();
         // Once the request is complete, its response has an independent upstream deadline.
         http.half_close(true)

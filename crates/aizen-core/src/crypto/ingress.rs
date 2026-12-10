@@ -1,12 +1,15 @@
 //! Server-authenticated TLS ingress for edge services.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
-use rustls::{NamedGroup, ProtocolVersion};
+use rustls::{NamedGroup, ProtocolVersion, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::{server::TlsStream, TlsAcceptor};
+use tokio_rustls::{
+    server::{LazyConfigAcceptor, StartHandshake, TlsStream},
+    TlsAcceptor,
+};
 
 use super::{server_config, HybridServer};
 use crate::{
@@ -24,9 +27,12 @@ pub enum IngressPolicy {
 
 /// Shares a prebuilt TLS configuration for server-authenticated ingress.
 pub struct IngressTls {
-    acceptor: TlsAcceptor,
+    config: Arc<ServerConfig>,
     policy: IngressPolicy,
 }
+
+/// A parsed ClientHello and the transport on which it arrived.
+pub struct PendingIngress<IO>(StartHandshake<IO>);
 
 /// One accepted ingress connection and the TLS parameters negotiated for it.
 pub struct IngressConnection<IO>(TlsStream<IO>);
@@ -43,22 +49,34 @@ impl HybridServer {
             IngressPolicy::HybridRequired => NegotiationPolicy::HybridRequired,
         };
         Ok(IngressTls {
-            acceptor: TlsAcceptor::from(server_config(negotiation, chain, key, None)?),
+            config: server_config(negotiation, chain, key, None)?,
             policy,
         })
     }
 }
 
 impl IngressTls {
+    /// Read the ClientHello before choosing the server configuration.
+    pub async fn begin<IO: AsyncRead + AsyncWrite + Unpin>(
+        io: IO,
+    ) -> Result<PendingIngress<IO>, ProbeError> {
+        LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io)
+            .await
+            .map(PendingIngress)
+            .map_err(ProbeError::from_tls_io)
+    }
     pub async fn accept<IO: AsyncRead + AsyncWrite + Unpin>(
         &self,
         io: IO,
     ) -> Result<IngressConnection<IO>, ProbeError> {
-        let tls = self
-            .acceptor
+        let tls = TlsAcceptor::from(Arc::clone(&self.config))
             .accept(io)
             .await
             .map_err(ProbeError::from_tls_io)?;
+        self.validate(tls)
+    }
+
+    fn validate<IO>(&self, tls: TlsStream<IO>) -> Result<IngressConnection<IO>, ProbeError> {
         let connection = IngressConnection(tls);
         if self.policy == IngressPolicy::HybridRequired
             && (connection.protocol_version() != Some(ProtocolVersion::TLSv1_3)
@@ -69,6 +87,21 @@ impl IngressTls {
             ));
         }
         Ok(connection)
+    }
+}
+
+impl<IO: AsyncRead + AsyncWrite + Unpin> PendingIngress<IO> {
+    pub fn client_hello(&self) -> rustls::server::ClientHello<'_> {
+        self.0.client_hello()
+    }
+
+    pub async fn accept(self, tls: &IngressTls) -> Result<IngressConnection<IO>, ProbeError> {
+        let stream = self
+            .0
+            .into_stream(Arc::clone(&tls.config))
+            .await
+            .map_err(ProbeError::from_tls_io)?;
+        tls.validate(stream)
     }
 }
 

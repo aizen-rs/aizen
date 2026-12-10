@@ -120,7 +120,7 @@ pub(crate) async fn forward(
     Ok(response)
 }
 
-fn empty(status: StatusCode) -> Response<ProxyBody> {
+pub(crate) fn empty(status: StatusCode) -> Response<ProxyBody> {
     let mut response = Response::new(ProxyBody {
         incoming: None,
         _driver: None,

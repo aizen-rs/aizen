@@ -22,7 +22,9 @@ aizen-scan = { path = "../aizen-scan", version = "0.1.0" }
 clap.workspace = true
 futures-util.workspace = true
 rustls.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "signal", "net"] }
 webpki-roots.workspace = true
 

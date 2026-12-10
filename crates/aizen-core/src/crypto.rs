@@ -3,7 +3,7 @@
 mod ingress;
 mod probe;
 
-pub use ingress::{IngressConnection, IngressPolicy, IngressTls};
+pub use ingress::{IngressConnection, IngressPolicy, IngressTls, PendingIngress};
 
 pub use probe::{ProbeTls, ProbeVerification};
 
