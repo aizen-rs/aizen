@@ -1,6 +1,7 @@
 //! Bounded TLS termination and streaming reverse proxy for HTTP/1.1 and HTTP/2.
 
 mod identity;
+mod metrics;
 mod proxy;
 mod routing;
 pub use identity::{ReloadError, ReloadHandle};
@@ -12,7 +13,7 @@ use std::{
     io::{self, Write},
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
-    sync::Arc,
+    sync::{atomic::Ordering::Relaxed, Arc},
     time::Duration,
 };
 
@@ -140,6 +141,7 @@ pub struct Gate {
     limits: GateLimits,
     http: HttpLimits,
     inflight: Arc<Semaphore>,
+    metrics: Option<(TcpListener, Arc<metrics::Metrics>)>,
 }
 
 impl Gate {
@@ -217,31 +219,55 @@ impl Gate {
             limits,
             http,
             inflight: Arc::new(Semaphore::new(http.max_inflight_requests.get())),
+            metrics: None,
         }
+    }
+
+    /// Serve Prometheus metrics on a separate plain HTTP listener.
+    /// Bind to a trusted interface when metrics are for internal use.
+    pub fn with_metrics_listener(mut self, listener: TcpListener) -> Self {
+        self.metrics = Some((listener, Arc::new(metrics::Metrics::default())));
+        self
     }
 
     /// Return a handle for replacing identities on a multi-route listener.
     pub fn reload_handle(&self) -> Option<ReloadHandle> {
-        self.routing.reload_handle()
+        self.routing.reload_handle().map(|handle| {
+            handle.with_metrics(
+                self.metrics
+                    .as_ref()
+                    .map(|(_, metrics)| Arc::clone(metrics)),
+            )
+        })
     }
 
     /// Serve until shutdown. Stop accepting immediately and drain HTTP connections
     /// within the configured shutdown timeout.
     pub async fn serve(
-        self,
+        mut self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), GateError> {
         let limits = self.limits;
+        let metrics = self.metrics.take();
+        let counters = metrics.as_ref().map(|(_, counters)| Arc::clone(counters));
         let gate = Arc::new(self);
-        serve_bounded(
+        let ingress = serve_bounded(
             listener,
             limits.max_connections,
             limits.shutdown_timeout,
             shutdown,
-            move |socket, peer, drain| Arc::clone(&gate).connection(socket, peer, drain),
-        )
-        .await
+            move |socket, peer, drain| {
+                Arc::clone(&gate).connection(socket, peer, drain, counters.clone())
+            },
+        );
+        match metrics {
+            Some((listener, counters)) => tokio::select! {
+                result = ingress => result,
+                result = metrics::serve(listener, counters) => result,
+            },
+            None => ingress.await,
+        }
         .map_err(GateError::Accept)
     }
 
@@ -250,7 +276,9 @@ impl Gate {
         socket: TcpStream,
         peer: SocketAddr,
         mut drain: ConnectionDrain,
+        metrics: Option<Arc<metrics::Metrics>>,
     ) {
+        let _active = metrics.as_ref().map(|metrics| metrics.connection());
         let _ = socket.set_nodelay(true);
         let started = tokio::time::Instant::now();
         let (tls, domain, upstream) = tokio::select! {
@@ -259,16 +287,31 @@ impl Gate {
             result = timeout(self.limits.handshake_timeout, self.routing.accept(socket)) => match result {
                 Ok(Ok(tls)) => tls,
                 Ok(Err(error)) => {
+                    if let Some(metrics) = &metrics {
+                        metrics.rejected.fetch_add(1, Relaxed);
+                    }
                     tracing::debug!(link = "ingress", %peer, %error, "TLS handshake rejected");
                     return;
                 }
                 Err(_) => {
+                    if let Some(metrics) = &metrics {
+                        metrics.rejected.fetch_add(1, Relaxed);
+                    }
                     tracing::debug!(link = "ingress", %peer, "TLS handshake timed out");
                     return;
                 }
             },
         };
         let named_group = tls.named_group();
+        let hybrid = named_group == Some(NamedGroup::X25519MLKEM768);
+        if let Some(metrics) = &metrics {
+            let counter = if hybrid {
+                &metrics.hybrid
+            } else {
+                &metrics.classical
+            };
+            counter.fetch_add(1, Relaxed);
+        }
         let h2 = tls.alpn_protocol() == Some(b"h2");
         tracing::debug!(
             link = "ingress", %peer, tls_version = ?tls.protocol_version(), ?named_group, h2,
@@ -278,31 +321,38 @@ impl Gate {
         let context = Arc::new(RequestContext {
             metadata: proxy::IngressMetadata {
                 peer_ip: forwarded_ip(peer),
-                hybrid: named_group == Some(NamedGroup::X25519MLKEM768),
+                hybrid,
             },
             domain,
             upstream,
             limits: self.limits,
             inflight: Arc::clone(&self.inflight),
         });
+        let request_metrics = metrics.clone();
         let service = service_fn(move |request| {
             let context = Arc::clone(&context);
+            let metrics = request_metrics.clone();
             async move {
-                if context
+                let response = if context
                     .domain
                     .as_deref()
                     .is_some_and(|domain| !routing::matches_domain(&request, domain))
                 {
-                    return Ok(proxy::empty(hyper::StatusCode::MISDIRECTED_REQUEST));
+                    proxy::empty(hyper::StatusCode::MISDIRECTED_REQUEST)
+                } else {
+                    proxy::forward(
+                        request,
+                        &context.upstream,
+                        &context.metadata,
+                        context.limits,
+                        &context.inflight,
+                    )
+                    .await?
+                };
+                if let Some(metrics) = metrics {
+                    metrics.response(response.status());
                 }
-                proxy::forward(
-                    request,
-                    &context.upstream,
-                    &context.metadata,
-                    context.limits,
-                    &context.inflight,
-                )
-                .await
+                Ok::<_, std::convert::Infallible>(response)
             }
         });
         let io = timeout_stream(tls.into_stream(), self.limits, h2);

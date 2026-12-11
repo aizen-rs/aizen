@@ -55,11 +55,16 @@ pub enum ReloadError {
 
 /// Publishes complete TLS identity snapshots without touching routes or upstream pools.
 #[derive(Clone, Debug)]
-pub struct ReloadHandle(Arc<IdentityStore>);
+pub struct ReloadHandle(Arc<IdentityStore>, Option<Arc<crate::metrics::Metrics>>);
 
 impl ReloadHandle {
     pub(crate) fn new(store: Arc<IdentityStore>) -> Self {
-        Self(store)
+        Self(store, None)
+    }
+
+    pub(crate) fn with_metrics(mut self, metrics: Option<Arc<crate::metrics::Metrics>>) -> Self {
+        self.1 = metrics;
+        self
     }
 
     /// Validate the full replacement and publish it atomically on success.
@@ -92,6 +97,11 @@ impl ReloadHandle {
             entry.insert(Arc::new(ingress));
         }
         self.0.snapshot.store(Arc::new(replacement));
+        if let Some(metrics) = &self.1 {
+            metrics
+                .reloads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(())
     }
 }

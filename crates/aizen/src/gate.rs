@@ -61,6 +61,9 @@ pub(crate) struct GateArgs {
     /// Interval in seconds between upstream hostname lookups.
     #[arg(long, default_value = "30")]
     upstream_dns_ttl: NonZeroU64,
+    /// Optional plain HTTP listener for Prometheus metrics.
+    #[arg(long)]
+    metrics_listen: Option<SocketAddr>,
     /// Read idle and HTTP header deadline in seconds.
     #[arg(long, default_value = "30")]
     read_timeout: NonZeroU64,
@@ -193,6 +196,13 @@ pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
             .await?,
             Vec::new(),
         )
+    };
+    let gate = if let Some(address) = args.metrics_listen {
+        let listener = TcpListener::bind(address).await?;
+        eprintln!("aizen gate metrics listening on {}", listener.local_addr()?);
+        gate.with_metrics_listener(listener)
+    } else {
+        gate
     };
     let listener = TcpListener::bind(args.listen).await?;
     let shutdown = shutdown_signal()?;
