@@ -378,3 +378,40 @@ async fn gate_sighup_reloads_valid_pem_and_keeps_old_identity_on_failure() {
         .unwrap()
         .success());
 }
+
+#[tokio::test]
+async fn sarif_reports_tls_findings_and_probe_failures_without_reprobing() {
+    let (hybrid, _, hybrid_count) = counted_endpoint(NegotiationPolicy::HybridRequired).await;
+    let (classic, _, classic_count) = counted_endpoint(NegotiationPolicy::ClassicOnly).await;
+    let failed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let failing_address = failed.local_addr().unwrap().to_string();
+    let failure = tokio::spawn(async move {
+        drop(failed.accept().await.unwrap());
+    });
+    let output = run(vec![
+        "scan".into(),
+        hybrid,
+        classic.clone(),
+        failing_address.clone(),
+        "--insecure".into(),
+        "--format".into(),
+        "sarif".into(),
+        "--fail-on-vulnerable".into(),
+    ])
+    .await;
+    failure.await.unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(hybrid_count.load(Ordering::Relaxed), 1);
+    assert_eq!(classic_count.load(Ordering::Relaxed), 1);
+    let sarif: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    let run = &sarif["runs"][0];
+    assert_eq!(run["tool"]["driver"]["name"], "aizen");
+    let results = run["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().any(
+        |finding| finding["ruleId"] == "AIZEN001" && finding["properties"]["target"] == classic
+    ));
+    assert!(results.iter().any(|finding| finding["ruleId"] == "AIZEN004"
+        && finding["properties"]["target"] == failing_address));
+}
