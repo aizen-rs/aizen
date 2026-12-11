@@ -10,6 +10,11 @@ readme = "../../README.md"
 keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["command-line-utilities", "cryptography", "network-programming"]
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 [dependencies]
 time.workspace = true
 aizen-core = { path = "../aizen-core", version = "0.2.0" }
