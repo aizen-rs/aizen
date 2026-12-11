@@ -34,7 +34,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{mpsc, Semaphore},
     time::timeout,
 };
 use tokio_io_timeout::TimeoutStream;
@@ -313,6 +313,12 @@ impl Gate {
             counter.fetch_add(1, Relaxed);
         }
         let h2 = tls.alpn_protocol() == Some(b"h2");
+        let (upgrade_sender, mut upgrade_receiver) = if h2 {
+            (None, None)
+        } else {
+            let (sender, receiver) = mpsc::channel(1);
+            (Some(sender), Some(receiver))
+        };
         tracing::debug!(
             link = "ingress", %peer, tls_version = ?tls.protocol_version(), ?named_group, h2,
             handshake_ms = started.elapsed().as_millis() as u64, "TLS handshake accepted"
@@ -327,6 +333,7 @@ impl Gate {
             upstream,
             limits: self.limits,
             inflight: Arc::clone(&self.inflight),
+            upgrades: upgrade_sender,
         });
         let request_metrics = metrics.clone();
         let service = service_fn(move |request| {
@@ -346,6 +353,7 @@ impl Gate {
                         &context.metadata,
                         context.limits,
                         &context.inflight,
+                        context.upgrades.as_ref(),
                     )
                     .await?
                 };
@@ -355,8 +363,7 @@ impl Gate {
                 Ok::<_, std::convert::Infallible>(response)
             }
         });
-        let io = timeout_stream(tls.into_stream(), self.limits, h2);
-        tokio::pin!(io);
+        let io = Box::pin(timeout_stream(tls.into_stream(), self.limits, h2));
         let result = if h2 {
             let mut http = http2::Builder::new(TokioExecutor::new());
             http.max_concurrent_streams(self.http.max_streams_per_connection.get())
@@ -380,7 +387,9 @@ impl Gate {
                 .timer(TokioTimer::new())
                 .header_read_timeout(self.limits.read_timeout)
                 .max_buf_size(64 * 1024);
-            let connection = http.serve_connection(TokioIo::new(io), service);
+            let connection = http
+                .serve_connection(TokioIo::new(io), service)
+                .with_upgrades();
             tokio::pin!(connection);
             tokio::select! {
                 result = &mut connection => result,
@@ -392,6 +401,11 @@ impl Gate {
         };
         if let Err(error) = result {
             tracing::debug!(link = "ingress", %peer, %error, "HTTP connection ended with an error");
+        } else if let Some(upgrade) = upgrade_receiver
+            .as_mut()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            upgrade.relay().await;
         }
     }
 }
@@ -402,6 +416,7 @@ struct RequestContext {
     upstream: Arc<Upstream>,
     limits: GateLimits,
     inflight: Arc<Semaphore>,
+    upgrades: Option<mpsc::Sender<proxy::WebSocket>>,
 }
 
 fn http_alpn() -> Vec<Vec<u8>> {

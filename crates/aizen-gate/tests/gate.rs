@@ -574,3 +574,106 @@ async fn identity_replacement_is_atomic_and_existing_connection_stays_routed() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn websocket_relays_over_verified_http1_and_drains() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("https://{}", listener.local_addr().unwrap());
+    let (chain, key, upstream_roots) = identity();
+    let mut backend_tls = server_config(NegotiationPolicy::ClassicOnly, chain, key, None).unwrap();
+    std::sync::Arc::make_mut(&mut backend_tls).alpn_protocols =
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let backend = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let tls = TlsAcceptor::from(backend_tls).accept(socket).await.unwrap();
+        assert_eq!(
+            tls.get_ref().1.alpn_protocol(),
+            Some(b"http/1.1".as_slice())
+        );
+        let (upgrade_tx, mut upgrades) = tokio::sync::mpsc::channel(1);
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(tls),
+                service_fn(move |mut request| {
+                    assert_eq!(request.headers()["upgrade"], "websocket");
+                    assert!(request.headers().get("x-remove-me").is_none());
+                    upgrade_tx
+                        .try_send(hyper::upgrade::on(&mut request))
+                        .unwrap();
+                    std::future::ready(Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(101)
+                            .header("connection", "Upgrade")
+                            .header("upgrade", "websocket")
+                            .header("sec-websocket-accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    ))
+                }),
+            )
+            .with_upgrades()
+            .await
+            .unwrap();
+        let mut io = TokioIo::new(upgrades.try_recv().unwrap().await.unwrap());
+        let mut bytes = [0; 4];
+        io.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        io.write_all(b"pong").await.unwrap();
+        io.shutdown().await.unwrap();
+    });
+
+    let (chain, key, roots) = identity();
+    let gate = Gate::new(
+        HybridServer::for_ingress(IngressPolicy::HybridRequired, chain, key).unwrap(),
+        upstream.parse().unwrap(),
+        upstream_roots,
+        GateLimits::default(),
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let gate = tokio::spawn(gate.serve(listener, async {
+        let _ = stopped.await;
+    }));
+    let tls = TlsConnector::from(client_config(NegotiationPolicy::HybridRequired, roots).unwrap())
+        .connect(
+            "127.0.0.1".try_into().unwrap(),
+            TcpStream::connect(address).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    let (mut client, connection) = http1::handshake::<_, Full<Bytes>>(TokioIo::new(tls))
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection.with_upgrades());
+    let mut response = client
+        .send_request(
+            Request::builder()
+                .uri("/socket")
+                .header("host", "gateway.example")
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade, x-remove-me")
+                .header("x-remove-me", "spoof")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 101);
+    let mut socket = TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
+    stop.send(()).unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut bytes = [0; 4];
+    socket.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"pong");
+    socket.shutdown().await.unwrap();
+    driver.await.unwrap().unwrap();
+    backend.await.unwrap();
+    gate.await.unwrap().unwrap();
+}

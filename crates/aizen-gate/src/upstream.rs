@@ -37,6 +37,7 @@ enum Transport {
     Http,
     VerifiedClassicalTls {
         connector: TlsConnector,
+        http1_connector: TlsConnector,
         server_name: ServerName<'static>,
     },
 }
@@ -55,6 +56,7 @@ pub(crate) struct Upstream {
     origin: Uri,
     pub(crate) authority: HeaderValue,
     client: Client<Connector, ProxyBody>,
+    websocket_client: Client<Connector, ProxyBody>,
     dns_refresh: Option<JoinHandle<()>>,
 }
 
@@ -142,9 +144,12 @@ impl Upstream {
                     .map_err(|_| GateError::InvalidUpstream)?;
                 let mut config = client_config(NegotiationPolicy::ClassicOnly, roots)?;
                 Arc::make_mut(&mut config).alpn_protocols = crate::http_alpn();
+                let mut http1_config = Arc::clone(&config);
+                Arc::make_mut(&mut http1_config).alpn_protocols = vec![b"http/1.1".to_vec()];
                 (
                     Transport::VerifiedClassicalTls {
                         connector: TlsConnector::from(config),
+                        http1_connector: TlsConnector::from(http1_config),
                         server_name,
                     },
                     443,
@@ -189,14 +194,15 @@ impl Upstream {
                 },
             ))
         });
-        let connector = Connector(Arc::new(UpstreamTransport {
+        let transport = Arc::new(UpstreamTransport {
             addresses,
             transport,
             limits,
             global_connections,
             route_connections: Arc::new(Semaphore::new(http.max_connections_per_upstream.get())),
-        }));
-        let client = Client::builder(TokioExecutor::new())
+        });
+        let mut client_builder = Client::builder(TokioExecutor::new());
+        client_builder
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(limits.read_timeout)
             .pool_max_idle_per_host(1)
@@ -204,12 +210,14 @@ impl Upstream {
             .http2_max_header_list_size(http.max_header_bytes.get())
             .http2_initial_max_send_streams(http.max_streams_per_connection.get() as usize)
             .http2_max_send_buf_size(64 * 1024)
-            .retry_canceled_requests(false)
-            .build(connector);
+            .retry_canceled_requests(false);
+        let client = client_builder.build(Connector(Arc::clone(&transport), false));
+        let websocket_client = client_builder.build(Connector(transport, true));
         Ok(Self {
             origin: uri,
             authority,
             client,
+            websocket_client,
             dns_refresh,
         })
     }
@@ -218,11 +226,17 @@ impl Upstream {
         &self,
         mut request: Request<ProxyBody>,
         limits: GateLimits,
+        websocket: bool,
     ) -> Result<Response<Incoming>, UpstreamError> {
         let mut parts = self.origin.clone().into_parts();
         parts.path_and_query = request.uri().path_and_query().cloned();
         *request.uri_mut() = Uri::from_parts(parts).map_err(|_| UpstreamError::InvalidUri)?;
-        timeout(limits.read_timeout, self.client.request(request))
+        let client = if websocket {
+            &self.websocket_client
+        } else {
+            &self.client
+        };
+        timeout(limits.read_timeout, client.request(request))
             .await
             .map_err(|_| UpstreamError::ResponseTimeout)?
             .map_err(UpstreamError::Http)
@@ -263,7 +277,7 @@ async fn refresh_addresses(
 }
 
 #[derive(Debug, Clone)]
-struct Connector(Arc<UpstreamTransport>);
+struct Connector(Arc<UpstreamTransport>, bool);
 
 #[derive(Debug)]
 struct UpstreamTransport {
@@ -285,12 +299,13 @@ impl Service<Uri> for Connector {
 
     fn call(&mut self, _: Uri) -> Self::Future {
         let config = Arc::clone(&self.0);
-        Box::pin(async move { config.connect().await })
+        let websocket = self.1;
+        Box::pin(async move { config.connect(websocket).await })
     }
 }
 
 impl UpstreamTransport {
-    async fn connect(&self) -> Result<TokioIo<UpstreamIo>, UpstreamError> {
+    async fn connect(&self, websocket: bool) -> Result<TokioIo<UpstreamIo>, UpstreamError> {
         let permits = [&self.route_connections, &self.global_connections].map(|semaphore| {
             Arc::clone(semaphore)
                 .try_acquire_owned()
@@ -322,8 +337,14 @@ impl UpstreamTransport {
             }
             Transport::VerifiedClassicalTls {
                 connector,
+                http1_connector,
                 server_name,
             } => {
+                let connector = if websocket {
+                    http1_connector
+                } else {
+                    connector
+                };
                 let started = tokio::time::Instant::now();
                 let tls = timeout(
                     self.limits.handshake_timeout,

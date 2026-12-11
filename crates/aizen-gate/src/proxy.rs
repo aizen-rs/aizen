@@ -10,13 +10,15 @@ use std::{
 use hyper::{
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     header::{self, HeaderName, HeaderValue},
+    upgrade::{self, OnUpgrade},
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
 };
 
 use crate::{upstream::Upstream, GateLimits};
+use hyper_util::rt::TokioIo;
 
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, OwnedSemaphorePermit, Semaphore},
     time::{sleep, Sleep},
 };
 
@@ -25,6 +27,30 @@ const PQC_GROUP: &str = "x-aizen-pqc-group";
 pub(crate) struct IngressMetadata {
     pub(crate) peer_ip: HeaderValue,
     pub(crate) hybrid: bool,
+}
+
+pub(crate) struct WebSocket {
+    downstream: OnUpgrade,
+    upstream: OnUpgrade,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl WebSocket {
+    pub(crate) async fn relay(self) {
+        match tokio::try_join!(self.downstream, self.upstream) {
+            Ok((downstream, upstream)) => {
+                if let Err(error) = tokio::io::copy_bidirectional(
+                    &mut TokioIo::new(downstream),
+                    &mut TokioIo::new(upstream),
+                )
+                .await
+                {
+                    tracing::debug!(%error, "WebSocket relay stopped");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "WebSocket upgrade failed"),
+        }
+    }
 }
 
 /// Streams data frames and applies an idle deadline to each body independently.
@@ -97,10 +123,19 @@ pub(crate) async fn forward(
     ingress: &IngressMetadata,
     limits: GateLimits,
     inflight: &Arc<Semaphore>,
+    upgrades: Option<&mpsc::Sender<WebSocket>>,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    if request.method() == Method::CONNECT || request.headers().contains_key(header::UPGRADE) {
+    let websocket = upgrades.is_some()
+        && request.version() == Version::HTTP_11
+        && request.method() == Method::GET
+        && request.body().is_end_stream()
+        && is_websocket_upgrade(request.headers());
+    if request.method() == Method::CONNECT
+        || (request.headers().contains_key(header::UPGRADE) && !websocket)
+    {
         return Ok(empty(StatusCode::METHOD_NOT_ALLOWED));
     }
+    let downstream_upgrade = websocket.then(|| upgrade::on(&mut request));
     let Ok(permit) = Arc::clone(inflight).try_acquire_owned() else {
         return Ok(empty(StatusCode::SERVICE_UNAVAILABLE));
     };
@@ -113,6 +148,9 @@ pub(crate) async fn forward(
     *request.version_mut() = Version::HTTP_11;
     let headers = request.headers_mut();
     strip_hop_headers(headers);
+    if websocket {
+        set_websocket_headers(headers);
+    }
     headers.remove("forwarded");
     headers.remove("x-forwarded-host");
     headers.remove(PQC_GROUP);
@@ -132,10 +170,33 @@ pub(crate) async fn forward(
         idle_timeout: limits.read_timeout,
         _request: Some(Arc::clone(&permit)),
     });
-    let response = match upstream.request(request, limits).await {
+    let response = match upstream.request(request, limits, websocket).await {
         Ok(mut response) => {
             if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-                return Ok(empty(StatusCode::BAD_GATEWAY));
+                let (Some(downstream), Some(upgrades)) = (downstream_upgrade, upgrades) else {
+                    return Ok(empty(StatusCode::BAD_GATEWAY));
+                };
+                if response.version() != Version::HTTP_11
+                    || !is_websocket_upgrade(response.headers())
+                {
+                    return Ok(empty(StatusCode::BAD_GATEWAY));
+                }
+                let upstream = upgrade::on(&mut response);
+                if upgrades
+                    .try_send(WebSocket {
+                        downstream,
+                        upstream,
+                        _permit: permit,
+                    })
+                    .is_err()
+                {
+                    return Ok(empty(StatusCode::BAD_GATEWAY));
+                }
+                let mut switching = empty(StatusCode::SWITCHING_PROTOCOLS);
+                *switching.headers_mut() = std::mem::take(response.headers_mut());
+                strip_hop_headers(switching.headers_mut());
+                set_websocket_headers(switching.headers_mut());
+                return Ok(switching);
             }
             *response.version_mut() = downstream_version;
             strip_hop_headers(response.headers_mut());
@@ -159,6 +220,27 @@ pub(crate) async fn forward(
         }
     };
     Ok(response)
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let mut protocols = headers.get_all(header::UPGRADE).iter();
+    protocols.next().is_some_and(|value| {
+        value
+            .as_bytes()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"websocket")
+    }) && protocols.next().is_none()
+        && headers.get_all(header::CONNECTION).iter().any(|value| {
+            value
+                .as_bytes()
+                .split(|byte| *byte == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"upgrade"))
+        })
+}
+
+fn set_websocket_headers(headers: &mut HeaderMap) {
+    headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
 }
 
 pub(crate) fn empty(status: StatusCode) -> Response<ProxyBody> {
