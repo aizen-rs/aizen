@@ -5,7 +5,7 @@ mod dns;
 mod target;
 
 pub use aizen_core::{
-    crypto::{CertificateEvidence, HandshakeEvidence},
+    crypto::{CertificateEvidence, HandshakeEvidence, SubjectAlternativeName},
     error::{ConfigError, ProbeError},
     policy::{NegotiationPolicy, RiskAssessment},
 };

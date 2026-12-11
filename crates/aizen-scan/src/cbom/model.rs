@@ -107,6 +107,7 @@ struct CertificateProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     not_valid_after: Option<String>,
     subject_public_key_ref: String,
+    signature_algorithm_ref: String,
 }
 
 #[derive(Serialize)]
@@ -260,18 +261,18 @@ fn algorithm<'a>(
     )
 }
 
-fn certificate_assets(reference: String, evidence: &CertificateEvidence) -> [Component<'_>; 3] {
+fn certificate_assets(reference: String, evidence: &CertificateEvidence) -> [Component<'_>; 4] {
     let key_ref = format!("{reference}:key");
     let algorithm_ref = format!("{reference}:algorithm");
-    let mut algorithm = algorithm(
+    let mut key_algorithm = algorithm(
         algorithm_ref.clone(),
         evidence.public_key_algorithm(),
         None,
         evidence.curve_oid.as_deref().and_then(curve_name),
     );
-    algorithm.crypto_properties.oid = Some(&evidence.public_key_algorithm_oid);
+    key_algorithm.crypto_properties.oid = Some(&evidence.public_key_algorithm_oid);
     if let Some(oid) = evidence.curve_oid.as_deref() {
-        algorithm
+        key_algorithm
             .properties
             .push(Property::new("aizen:x509:curve-oid", oid));
     }
@@ -288,7 +289,15 @@ fn certificate_assets(reference: String, evidence: &CertificateEvidence) -> [Com
         },
     );
 
-    let certificate = Component::new(
+    let signature_algorithm_ref = format!("{reference}:signature");
+    let mut signature = algorithm(
+        signature_algorithm_ref.clone(),
+        &evidence.signature_algorithm_oid,
+        Some("signature"),
+        None,
+    );
+    signature.crypto_properties.oid = Some(&evidence.signature_algorithm_oid);
+    let mut certificate = Component::new(
         reference,
         "X.509 certificate",
         Asset::Certificate {
@@ -297,10 +306,18 @@ fn certificate_assets(reference: String, evidence: &CertificateEvidence) -> [Com
                 not_valid_before: timestamp(evidence.not_before_unix),
                 not_valid_after: timestamp(evidence.not_after_unix),
                 subject_public_key_ref: key_ref,
+                signature_algorithm_ref,
             },
         },
     );
-    [algorithm, key, certificate]
+    if !evidence.subject_alt_names.is_empty() {
+        certificate.properties.push(Property::new(
+            "aizen:x509:subject-alt-names",
+            serde_json::to_string(&evidence.subject_alt_names)
+                .expect("typed certificate names are always JSON-serializable"),
+        ));
+    }
+    [key_algorithm, signature, key, certificate]
 }
 
 fn classical_group_name(group: NamedGroup) -> Option<&'static str> {

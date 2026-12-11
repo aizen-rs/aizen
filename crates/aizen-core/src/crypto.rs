@@ -136,6 +136,70 @@ pub struct CertificateEvidence {
     pub curve_oid: Option<String>,
     pub not_before_unix: i64,
     pub not_after_unix: i64,
+    pub signature_algorithm_oid: String,
+    pub subject_alt_names: Vec<SubjectAlternativeName>,
+}
+
+/// Names as presented by the certificate, without using them as trust assertions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SubjectAlternativeName {
+    Dns(String),
+    Ip(std::net::IpAddr),
+    Email(String),
+    Uri(String),
+    DirectoryName(String),
+    RegisteredId(String),
+    OtherName { oid: String, hex: String },
+    X400Address(String),
+    EdiPartyName(String),
+    Invalid { tag: u32, hex: String },
+}
+
+impl SubjectAlternativeName {
+    fn from_general_name(name: &x509_parser::extensions::GeneralName<'_>) -> Self {
+        use x509_parser::extensions::GeneralName;
+
+        fn hex(bytes: &[u8]) -> String {
+            use std::fmt::Write;
+            let mut encoded = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                write!(encoded, "{byte:02x}").expect("writing to a string cannot fail");
+            }
+            encoded
+        }
+
+        match name {
+            GeneralName::DNSName(value) => Self::Dns((*value).into()),
+            GeneralName::RFC822Name(value) => Self::Email((*value).into()),
+            GeneralName::URI(value) => Self::Uri((*value).into()),
+            GeneralName::DirectoryName(value) => Self::DirectoryName(value.to_string()),
+            GeneralName::RegisteredID(oid) => Self::RegisteredId(oid.to_id_string()),
+            GeneralName::OtherName(oid, value) => Self::OtherName {
+                oid: oid.to_id_string(),
+                hex: hex(value),
+            },
+            GeneralName::X400Address(value) => Self::X400Address(hex(value.data)),
+            GeneralName::EDIPartyName(value) => Self::EdiPartyName(hex(value.data)),
+            GeneralName::Invalid(tag, value) => Self::Invalid {
+                tag: tag.0,
+                hex: hex(value),
+            },
+            GeneralName::IPAddress(value) => match *value {
+                [a, b, c, d] => Self::Ip(std::net::Ipv4Addr::new(*a, *b, *c, *d).into()),
+                bytes if bytes.len() == 16 => Self::Ip(
+                    std::net::Ipv6Addr::from(
+                        <[u8; 16]>::try_from(bytes).expect("IPv6 has 16 octets"),
+                    )
+                    .into(),
+                ),
+                bytes => Self::Invalid {
+                    tag: 7,
+                    hex: hex(bytes),
+                },
+            },
+        }
+    }
 }
 
 impl CertificateEvidence {
@@ -192,6 +256,19 @@ impl CertificateEvidence {
             curve_oid,
             not_before_unix: certificate.validity().not_before.timestamp(),
             not_after_unix: certificate.validity().not_after.timestamp(),
+            signature_algorithm_oid: certificate.signature_algorithm.algorithm.to_id_string(),
+            subject_alt_names: certificate
+                .subject_alternative_name()
+                .map_err(|_| ProbeError::CertificateEvidence { index })?
+                .map(|extension| {
+                    extension
+                        .value
+                        .general_names
+                        .iter()
+                        .map(SubjectAlternativeName::from_general_name)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }

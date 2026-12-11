@@ -338,10 +338,31 @@ async fn cbom_maps_real_handshakes_and_validates_offline() {
         .filter(|c| c["cryptoProperties"]["assetType"] == "certificate")
         .collect();
     assert_eq!(chain_refs.len(), 2);
+    let names: serde_json::Value = serde_json::from_str(
+        property(chain_refs[0], "aizen:x509:subject-alt-names")
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        names[0],
+        serde_json::json!({"kind": "ip", "value": "127.0.0.1"})
+    );
     for (certificate, algorithm_oid, size) in [
         (chain_refs[0], "1.2.840.113549.1.1.1", 2048),
         (chain_refs[1], "1.2.840.10045.2.1", 256),
     ] {
+        let signature_ref =
+            &certificate["cryptoProperties"]["certificateProperties"]["signatureAlgorithmRef"];
+        let signature = components
+            .iter()
+            .find(|c| c["bom-ref"] == *signature_ref)
+            .unwrap();
+        assert_eq!(signature["cryptoProperties"]["oid"], "1.2.840.10045.4.3.2");
+        assert_eq!(
+            signature["cryptoProperties"]["algorithmProperties"]["primitive"],
+            "signature"
+        );
         let key_ref =
             &certificate["cryptoProperties"]["certificateProperties"]["subjectPublicKeyRef"];
         let key = components
