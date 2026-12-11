@@ -61,6 +61,9 @@ struct Common {
     /// PEM trust roots for authenticating the tunnel peer.
     #[arg(long)]
     ca_cert: PathBuf,
+    /// Multiplex TCP streams over one authenticated TLS session. Enable on both endpoints.
+    #[arg(long)]
+    mux: bool,
     /// Maximum active connections, including setup.
     #[arg(long, default_value = "256")]
     max_connections: NonZeroUsize,
@@ -108,10 +111,15 @@ pub(crate) async fn run(args: TunnelArgs) -> Result<(), Box<dyn Error>> {
             let name = ServerName::try_from(name)?;
             let (chain, key) = identity(&common.cert, &common.key)?;
             let endpoint = HybridClient::new(common.peer_roots()?, chain, key)?;
+            let tunnel = Tunnel::client(endpoint, name, &remote, common.limits()).await?;
             (
                 "client",
                 listen,
-                Tunnel::client(endpoint, name, &remote, common.limits()).await?,
+                if common.mux {
+                    tunnel.with_mux()
+                } else {
+                    tunnel
+                },
             )
         }
         Mode::Server {
@@ -121,10 +129,15 @@ pub(crate) async fn run(args: TunnelArgs) -> Result<(), Box<dyn Error>> {
         } => {
             let (chain, key) = identity(&common.cert, &common.key)?;
             let endpoint = HybridServer::new(common.peer_roots()?, chain, key)?;
+            let tunnel = Tunnel::server(endpoint, &target, common.limits()).await?;
             (
                 "server",
                 listen,
-                Tunnel::server(endpoint, &target, common.limits()).await?,
+                if common.mux {
+                    tunnel.with_mux()
+                } else {
+                    tunnel
+                },
             )
         }
     };

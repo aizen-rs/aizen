@@ -1,5 +1,6 @@
 //! Fixed-route TCP forwarding over mutually authenticated hybrid TLS.
 
+mod mux;
 mod relay;
 
 use std::{future::Future, io, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
@@ -79,8 +80,9 @@ enum Mode {
 #[derive(Debug)]
 pub struct Tunnel {
     mode: Mode,
-    destination: Box<[SocketAddr]>,
+    destination: Arc<[SocketAddr]>,
     limits: TunnelLimits,
+    mux: bool,
 }
 
 impl Tunnel {
@@ -102,6 +104,13 @@ impl Tunnel {
         .await
     }
 
+    /// Multiplex local TCP streams over one authenticated TLS connection per client.
+    /// Both endpoints must enable this mode.
+    pub fn with_mux(mut self) -> Self {
+        self.mux = true;
+        self
+    }
+
     /// Authenticate remote tunnel clients before dialing the fixed local target.
     pub async fn server(
         endpoint: HybridServer,
@@ -112,11 +121,12 @@ impl Tunnel {
     }
 
     async fn new(mode: Mode, address: &str, limits: TunnelLimits) -> Result<Self, TunnelError> {
-        let destination: Box<[_]> = timeout(limits.connect_timeout, lookup_host(address))
+        let destination: Arc<[_]> = timeout(limits.connect_timeout, lookup_host(address))
             .await
             .map_err(|_| TunnelError::ResolveTimeout)?
             .map_err(TunnelError::Resolve)?
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         if destination.is_empty() {
             return Err(TunnelError::NoAddresses);
         }
@@ -124,6 +134,7 @@ impl Tunnel {
             mode,
             destination,
             limits,
+            mux: false,
         })
     }
 
@@ -133,6 +144,9 @@ impl Tunnel {
         listener: TcpListener,
         shutdown: impl Future<Output = ()>,
     ) -> io::Result<()> {
+        if self.mux {
+            return mux::serve(self, listener, shutdown).await;
+        }
         let limits = self.limits;
         let tunnel = Arc::new(self);
         serve_bounded(
@@ -180,24 +194,7 @@ impl Tunnel {
                 endpoint,
                 server_name,
             } => {
-                let remote = self.dial().await?;
-                let mut authorized = timeout(
-                    self.limits.connect_timeout,
-                    endpoint.connect(server_name.clone(), remote),
-                )
-                .await
-                .map_err(|_| ConnectionError::Timeout("tunnel TLS handshake"))??;
-                let mut marker = [0; READY.len()];
-                // Server-side client authentication can finish after the client handshake returns.
-                io_deadline(
-                    self.limits.connect_timeout,
-                    "tunnel readiness",
-                    authorized.read_exact(&mut marker),
-                )
-                .await?;
-                if marker != READY {
-                    return Err(ConnectionError::InvalidReadiness);
-                }
+                let authorized = self.connect_peer(endpoint, server_name, READY).await?;
                 Ok((socket, authorized))
             }
             Mode::Server(endpoint) => {
@@ -205,26 +202,60 @@ impl Tunnel {
                     .await
                     .map_err(|_| ConnectionError::Timeout("tunnel TLS handshake"))??;
                 let target = self.dial().await?;
-                io_deadline(self.limits.connect_timeout, "tunnel readiness", async {
-                    authorized.write_all(&READY).await?;
-                    authorized.flush().await
-                })
-                .await?;
+                self.write_ready(&mut authorized, READY).await?;
                 Ok((target, authorized))
             }
         }
     }
 
-    async fn dial(&self) -> Result<TcpStream, ConnectionError> {
-        let socket = io_deadline(
+    async fn connect_peer(
+        &self,
+        endpoint: &HybridClient,
+        server_name: &ServerName<'static>,
+        expected: [u8; 4],
+    ) -> Result<AuthorizedHybridStream<TcpStream>, ConnectionError> {
+        let remote = self.dial().await?;
+        let mut authorized = timeout(
             self.limits.connect_timeout,
-            "TCP connect",
-            TcpStream::connect(self.destination.as_ref()),
+            endpoint.connect(server_name.clone(), remote),
+        )
+        .await
+        .map_err(|_| ConnectionError::Timeout("tunnel TLS handshake"))??;
+        let mut marker = [0; 4];
+        // Server-side client authentication can finish after the client handshake returns.
+        io_deadline(
+            self.limits.connect_timeout,
+            "tunnel readiness",
+            authorized.read_exact(&mut marker),
         )
         .await?;
-        nodelay(&socket)?;
-        Ok(socket)
+        if marker != expected {
+            return Err(ConnectionError::InvalidReadiness);
+        }
+        Ok(authorized)
     }
+
+    async fn write_ready(
+        &self,
+        authorized: &mut AuthorizedHybridStream<TcpStream>,
+        marker: [u8; 4],
+    ) -> Result<(), ConnectionError> {
+        io_deadline(self.limits.connect_timeout, "tunnel readiness", async {
+            authorized.write_all(&marker).await?;
+            authorized.flush().await
+        })
+        .await
+    }
+
+    async fn dial(&self) -> Result<TcpStream, ConnectionError> {
+        dial(&self.destination, self.limits.connect_timeout).await
+    }
+}
+
+async fn dial(destination: &[SocketAddr], limit: Duration) -> Result<TcpStream, ConnectionError> {
+    let socket = io_deadline(limit, "TCP connect", TcpStream::connect(destination)).await?;
+    nodelay(&socket)?;
+    Ok(socket)
 }
 
 fn nodelay(socket: &TcpStream) -> Result<(), ConnectionError> {

@@ -22,7 +22,7 @@ pub(crate) async fn copy(
     transfer(local, peer, idle).await
 }
 
-async fn transfer<A, B>(left: A, right: B, idle: Duration) -> io::Result<(u64, u64)>
+pub(crate) async fn transfer<A, B>(left: A, right: B, idle: Duration) -> io::Result<(u64, u64)>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,

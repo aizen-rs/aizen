@@ -117,6 +117,10 @@ aizen scan internal.example:8443 --ca-cert private-root.pem --format cbom > cryp
 
 CycloneDX 1.6 CBOM records the TLS assets observed by the scan, including the negotiated group, cipher suite, and certificate public-key metadata. Exporting reuses those observations without additional probes. Stdout contains the BOM, and failed probes are reported on stderr and counted in the BOM metadata. Add `--fail-on-vulnerable` to return exit code 1 when a target lacks hybrid negotiation evidence. The dependency spool uses an automatically cleaned temporary file capped at 64 MiB.
 
+The v0.3.0 development version also records certificate signature algorithm OIDs
+and subject alternative names. Use `--format sarif` to stream SARIF 2.1.0
+findings and probe failures into audit tooling.
+
 ## Gateway quickstart
 
 ```sh
@@ -171,6 +175,12 @@ Each connection stays on the route selected by SNI. A request for a different ho
 
 Use `aizen gate --help` for the connection, request, stream and header limits.
 
+The v0.3.0 development version also supports HTTP/1.1 WebSocket upgrades and
+downstream client certificate authentication. Configure `--client-ca client-ca.pem`
+for a single upstream or `client_ca = "client-ca.pem"` on a TOML route.
+To expose Prometheus metrics on a separate listener, pass
+`--metrics-listen 127.0.0.1:9090` and scrape `/metrics`.
+
 ## Tunnel quickstart
 
 Run the server next to the TCP target. Its trust bundle authenticates tunnel clients.
@@ -190,6 +200,13 @@ aizen tunnel client \
 ```
 
 Point the application at `127.0.0.1:7000`. The segment between the two Aizen processes requires TLS 1.3, mutual certificate authentication, and `X25519MLKEM768`. The local listener and server-to-target TCP segments carry application bytes as-is. This runs in user space with ordinary TCP sockets. Both modes accept `--max-connections`, `--connect-timeout`, `--idle-timeout`, and `--shutdown-timeout`.
+
+In the v0.3.0 development version, add `--mux` to **both** tunnel commands to
+share one authenticated TLS session per client process. Each local TCP
+connection gets its own Yamux stream and backend TCP connection.
+`--max-connections` bounds active streams, and the server also uses it to
+bound accepted TLS sessions. When the shared session disconnects, affected
+streams close. The next local connection can establish a fresh session.
 
 ## Roadmap
 

@@ -14,8 +14,10 @@ categories = ["cryptography", "network-programming"]
 aizen-core = { path = "../aizen-core", version = "0.2.0" }
 rustls-pki-types.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["compat"] }
 tracing.workspace = true
+yamux.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
