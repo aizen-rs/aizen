@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-use rustls::{NamedGroup, ProtocolVersion, ServerConfig};
+use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -11,7 +11,7 @@ use tokio_rustls::{
     TlsAcceptor,
 };
 
-use super::{server_config, HybridServer};
+use super::{server_config_with_client_ca, HybridServer};
 use crate::{
     error::{ConfigError, ProbeError},
     policy::{NegotiationPolicy, PolicyViolation},
@@ -45,6 +45,17 @@ impl HybridServer {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<IngressTls, ConfigError> {
+        Self::for_named_ingress_with_client_ca(policy, name, chain, key, None)
+    }
+
+    /// Validate a routed identity and optionally require a trusted client certificate.
+    pub fn for_named_ingress_with_client_ca(
+        policy: IngressPolicy,
+        name: &str,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        client_ca: Option<Arc<RootCertStore>>,
+    ) -> Result<IngressTls, ConfigError> {
         let leaf = chain
             .first()
             .ok_or_else(|| ConfigError::Tls("empty ingress certificate chain".into()))?;
@@ -63,7 +74,7 @@ impl HybridServer {
                 ));
             }
         }
-        Self::for_ingress(policy, chain, key)
+        Self::for_ingress_with_client_ca(policy, chain, key, client_ca)
     }
 
     /// Configure edge ingress with a server identity and one of the hybrid policies.
@@ -72,12 +83,22 @@ impl HybridServer {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<IngressTls, ConfigError> {
+        Self::for_ingress_with_client_ca(policy, chain, key, None)
+    }
+
+    /// Configure ingress and require client authentication when CA roots are supplied.
+    pub fn for_ingress_with_client_ca(
+        policy: IngressPolicy,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        client_ca: Option<Arc<RootCertStore>>,
+    ) -> Result<IngressTls, ConfigError> {
         let negotiation = match policy {
             IngressPolicy::HybridPreferred => NegotiationPolicy::HybridPreferred,
             IngressPolicy::HybridRequired => NegotiationPolicy::HybridRequired,
         };
         Ok(IngressTls {
-            config: server_config(negotiation, chain, key, None)?,
+            config: server_config_with_client_ca(negotiation, chain, key, client_ca)?,
             policy,
         })
     }

@@ -3,6 +3,7 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -20,7 +21,7 @@ pub(crate) struct GateArgs {
     #[arg(long, default_value = "127.0.0.1:8443")]
     listen: SocketAddr,
     /// TOML file defining exact-name SNI routes.
-    #[arg(long, conflicts_with_all = ["upstream", "cert", "key", "upstream_ca", "policy"])]
+    #[arg(long, conflicts_with_all = ["upstream", "cert", "key", "upstream_ca", "client_ca", "policy"])]
     config: Option<PathBuf>,
     /// HTTP or HTTPS upstream origin, including the scheme.
     #[arg(long, required_unless_present = "config")]
@@ -34,6 +35,9 @@ pub(crate) struct GateArgs {
     /// Additional PEM trust roots for an HTTPS upstream.
     #[arg(long)]
     upstream_ca: Option<PathBuf>,
+    /// PEM trust roots for mandatory downstream client certificates.
+    #[arg(long)]
+    client_ca: Option<PathBuf>,
     /// Incoming TLS key exchange policy.
     #[arg(long, value_enum, default_value = "hybrid-preferred")]
     policy: Policy,
@@ -106,6 +110,7 @@ struct RouteFile {
     key: PathBuf,
     upstream: String,
     upstream_ca: Option<PathBuf>,
+    client_ca: Option<PathBuf>,
     #[serde(default)]
     policy: Policy,
 }
@@ -144,12 +149,22 @@ fn load_routes(
             domain: paths.domain.clone(),
             identity: paths.load()?,
             policy: route.policy.into(),
+            client_ca: route
+                .client_ca
+                .map(|ca| load_client_ca(&directory.join(ca)))
+                .transpose()?,
             upstream: route.upstream.parse()?,
             upstream_roots: roots,
         });
         files.push(paths);
     }
     Ok((configs, files))
+}
+
+fn load_client_ca(path: &Path) -> Result<Arc<rustls::RootCertStore>, Box<dyn Error>> {
+    let mut roots = rustls::RootCertStore::empty();
+    crate::add_pem_roots(&mut roots, path)?;
+    Ok(Arc::new(roots))
 }
 
 pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
@@ -184,7 +199,9 @@ pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
         if let Some(ca) = args.upstream_ca {
             crate::add_pem_roots(&mut roots, &ca)?;
         }
-        let ingress = HybridServer::for_ingress(args.policy.into(), chain, key)?;
+        let client_ca = args.client_ca.as_deref().map(load_client_ca).transpose()?;
+        let ingress =
+            HybridServer::for_ingress_with_client_ca(args.policy.into(), chain, key, client_ca)?;
         (
             Gate::with_http_limits(
                 ingress,

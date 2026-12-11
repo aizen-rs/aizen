@@ -15,7 +15,7 @@ use rustls_pki_types::{CertificateDer, DnsName, PrivateKeyDer};
 use tokio::{net::TcpStream, sync::Semaphore};
 
 use crate::{
-    identity::{IdentityStore, ReloadHandle},
+    identity::{IdentityPolicy, IdentityStore, ReloadHandle},
     upstream::Upstream,
     GateError, GateLimits, HttpLimits,
 };
@@ -31,6 +31,8 @@ pub struct VirtualHostConfig {
     pub domain: String,
     pub identity: TlsIdentity,
     pub policy: IngressPolicy,
+    /// Trust roots for required downstream client authentication, if enabled.
+    pub client_ca: Option<Arc<RootCertStore>>,
     pub upstream: Uri,
     pub upstream_roots: RootCertStore,
 }
@@ -86,11 +88,12 @@ impl Routing {
             let Entry::Vacant(entry) = upstreams.entry(Arc::from(name.as_ref())) else {
                 return Err(GateError::DuplicateDomain(config.domain));
             };
-            let ingress = HybridServer::for_named_ingress(
+            let ingress = HybridServer::for_named_ingress_with_client_ca(
                 config.policy,
                 name.as_ref(),
                 config.identity.chain,
                 config.identity.key,
+                config.client_ca.clone(),
             )?
             .with_alpn(crate::http_alpn());
             let upstream = Upstream::new(
@@ -101,7 +104,13 @@ impl Routing {
                 Arc::clone(&global_connections),
             )
             .await?;
-            policies.insert(Arc::clone(entry.key()), config.policy);
+            policies.insert(
+                Arc::clone(entry.key()),
+                IdentityPolicy {
+                    negotiation: config.policy,
+                    client_ca: config.client_ca,
+                },
+            );
             identities.insert(Arc::clone(entry.key()), Arc::new(ingress));
             entry.insert(Arc::new(upstream));
         }

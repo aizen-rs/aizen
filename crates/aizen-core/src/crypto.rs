@@ -100,13 +100,22 @@ pub fn server_config(
     key: PrivateKeyDer<'static>,
     client_roots: Option<RootCertStore>,
 ) -> Result<Arc<ServerConfig>, ConfigError> {
+    server_config_with_client_ca(policy, chain, key, client_roots.map(Arc::new))
+}
+
+fn server_config_with_client_ca(
+    policy: NegotiationPolicy,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    client_roots: Option<Arc<RootCertStore>>,
+) -> Result<Arc<ServerConfig>, ConfigError> {
     let provider = provider(policy);
     let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(versions(policy))
         .map_err(config_error)?;
     let builder = match client_roots {
         Some(roots) => builder.with_client_cert_verifier(
-            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+            WebPkiClientVerifier::builder_with_provider(roots, provider)
                 .build()
                 .map_err(|error| ConfigError::ClientVerifier(error.to_string()))?,
         ),

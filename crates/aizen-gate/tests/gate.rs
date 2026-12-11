@@ -407,6 +407,7 @@ async fn sni_routes_bind_certificate_policy_and_upstream() {
             domain: domain.into(),
             identity: TlsIdentity { chain, key },
             policy,
+            client_ca: None,
             upstream: named_backend(domain).await,
             upstream_roots: RootCertStore::empty(),
         });
@@ -504,6 +505,7 @@ async fn identity_replacement_is_atomic_and_existing_connection_stays_routed() {
             domain: domain.into(),
             identity: TlsIdentity { chain, key },
             policy: IngressPolicy::HybridRequired,
+            client_ca: None,
             upstream: named_backend(domain).await,
             upstream_roots: RootCertStore::empty(),
         });
@@ -676,4 +678,94 @@ async fn websocket_relays_over_verified_http1_and_drains() {
     driver.await.unwrap().unwrap();
     backend.await.unwrap();
     gate.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn routed_client_auth_survives_server_identity_reload() {
+    use aizen_core::crypto::HybridClient;
+
+    let domain = "mtls.example";
+    let (chain, key, mut server_roots) = identity_for(domain);
+    let (next_chain, next_key, next_roots) = identity_for(domain);
+    server_roots.extend(next_roots.roots);
+    let (client_chain, client_key, client_ca) = identity();
+    let (other_chain, other_key, _) = identity();
+    let trusted = HybridClient::new(server_roots.clone(), client_chain, client_key).unwrap();
+    let untrusted = HybridClient::new(server_roots.clone(), other_chain, other_key).unwrap();
+    let anonymous =
+        TlsConnector::from(client_config(NegotiationPolicy::HybridRequired, server_roots).unwrap());
+
+    let gate = Gate::from_routes(
+        vec![VirtualHostConfig {
+            domain: domain.into(),
+            identity: TlsIdentity { chain, key },
+            policy: IngressPolicy::HybridRequired,
+            client_ca: Some(std::sync::Arc::new(client_ca)),
+            upstream: named_backend("mtls").await,
+            upstream_roots: RootCertStore::empty(),
+        }],
+        GateLimits::default(),
+    )
+    .await
+    .unwrap();
+    let reload = gate.reload_handle().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let gate = tokio::spawn(gate.serve(listener, async {
+        let _ = stopped.await;
+    }));
+
+    for identity in [
+        None,
+        Some(TlsIdentity {
+            chain: next_chain,
+            key: next_key,
+        }),
+    ] {
+        if let Some(identity) = identity {
+            reload
+                .reload_identities(vec![(domain.into(), identity)])
+                .unwrap();
+        }
+        let socket = TcpStream::connect(address).await.unwrap();
+        if let Ok(stream) = anonymous.connect(domain.try_into().unwrap(), socket).await {
+            assert!(!mtls_request(stream, domain).await);
+        }
+        let socket = TcpStream::connect(address).await.unwrap();
+        if let Ok(stream) = untrusted.connect(domain.try_into().unwrap(), socket).await {
+            assert!(!mtls_request(stream.into_stream(), domain).await);
+        }
+        let stream = trusted
+            .connect(
+                domain.try_into().unwrap(),
+                TcpStream::connect(address).await.unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(mtls_request(stream.into_stream(), domain).await);
+    }
+    stop.send(()).unwrap();
+    gate.await.unwrap().unwrap();
+}
+
+async fn mtls_request(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    domain: &str,
+) -> bool {
+    let (mut sender, connection) = http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let response = sender
+        .send_request(
+            Request::builder()
+                .uri("/")
+                .header("host", domain)
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+    driver.abort();
+    response.is_ok_and(|response| response.status() == 200)
 }

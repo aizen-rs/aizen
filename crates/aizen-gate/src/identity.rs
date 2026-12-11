@@ -15,14 +15,20 @@ use crate::{routing::normalized_name, TlsIdentity};
 type Identities = HashMap<Arc<str>, Arc<IngressTls>>;
 
 #[derive(Debug)]
+pub(crate) struct IdentityPolicy {
+    pub(crate) negotiation: IngressPolicy,
+    pub(crate) client_ca: Option<Arc<rustls::RootCertStore>>,
+}
+
+#[derive(Debug)]
 pub(crate) struct IdentityStore {
-    policies: HashMap<Arc<str>, IngressPolicy>,
+    policies: HashMap<Arc<str>, IdentityPolicy>,
     snapshot: ArcSwap<Identities>,
     reload: Mutex<()>,
 }
 
 impl IdentityStore {
-    pub(crate) fn new(policies: HashMap<Arc<str>, IngressPolicy>, identities: Identities) -> Self {
+    pub(crate) fn new(policies: HashMap<Arc<str>, IdentityPolicy>, identities: Identities) -> Self {
         Self {
             policies,
             snapshot: ArcSwap::from_pointee(identities),
@@ -90,10 +96,15 @@ impl ReloadHandle {
             else {
                 return Err(ReloadError::DuplicateDomain(domain));
             };
-            let ingress =
-                HybridServer::for_named_ingress(*policy, name, identity.chain, identity.key)
-                    .map_err(|source| ReloadError::Identity { domain, source })?
-                    .with_alpn(crate::http_alpn());
+            let ingress = HybridServer::for_named_ingress_with_client_ca(
+                policy.negotiation,
+                name,
+                identity.chain,
+                identity.key,
+                policy.client_ca.clone(),
+            )
+            .map_err(|source| ReloadError::Identity { domain, source })?
+            .with_alpn(crate::http_alpn());
             entry.insert(Arc::new(ingress));
         }
         self.0.snapshot.store(Arc::new(replacement));
