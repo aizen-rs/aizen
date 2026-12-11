@@ -46,6 +46,8 @@ use upstream::Upstream;
 pub struct GateLimits {
     pub max_connections: NonZeroUsize,
     pub handshake_timeout: Duration,
+    /// Interval between upstream hostname lookups. Applies to new TCP connections.
+    pub upstream_dns_ttl: Duration,
     pub read_timeout: Duration,
     pub write_timeout: Duration,
     pub shutdown_timeout: Duration,
@@ -56,6 +58,7 @@ impl Default for GateLimits {
         Self {
             max_connections: NonZeroUsize::new(256).unwrap(),
             handshake_timeout: Duration::from_secs(5),
+            upstream_dns_ttl: Duration::from_secs(30),
             read_timeout: Duration::from_secs(30),
             write_timeout: Duration::from_secs(30),
             shutdown_timeout: Duration::from_secs(15),
@@ -122,6 +125,8 @@ pub enum GateError {
     UpstreamResolve(#[source] io::Error),
     #[error("upstream host resolved to no addresses")]
     UpstreamNoAddresses,
+    #[error("upstream DNS refresh interval must be positive")]
+    InvalidUpstreamDnsTtl,
     #[error(transparent)]
     Tls(#[from] ConfigError),
     #[error("listener accept failed: {0}")]

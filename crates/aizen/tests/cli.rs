@@ -120,6 +120,7 @@ async fn gate_cli_exposes_policy_and_resource_controls() {
         "--upstream-ca",
         "hybrid-required",
         "--max-connections",
+        "--upstream-dns-ttl",
         "--read-timeout",
         "--write-timeout",
         "--shutdown-timeout",

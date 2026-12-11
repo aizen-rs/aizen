@@ -28,4 +28,4 @@ tracing.workspace = true
 [dev-dependencies]
 http-body-util.workspace = true
 rcgen.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }

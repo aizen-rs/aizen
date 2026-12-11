@@ -2,13 +2,14 @@ use std::{
     fmt,
     future::Future,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
 };
 
 use aizen_core::{crypto::client_config, policy::NegotiationPolicy};
+use arc_swap::ArcSwap;
 use hyper::{body::Incoming, header::HeaderValue, Request, Response, Uri};
 use hyper_util::{
     client::legacy::{
@@ -24,7 +25,8 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{lookup_host, TcpStream},
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
+    task::JoinHandle,
+    time::{sleep, timeout},
 };
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
@@ -53,6 +55,15 @@ pub(crate) struct Upstream {
     origin: Uri,
     pub(crate) authority: HeaderValue,
     client: Client<Connector, ProxyBody>,
+    dns_refresh: Option<JoinHandle<()>>,
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        if let Some(task) = &self.dns_refresh {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -106,6 +117,9 @@ impl Upstream {
         http: HttpLimits,
         global_connections: Arc<Semaphore>,
     ) -> Result<Self, GateError> {
+        if limits.upstream_dns_ttl.is_zero() {
+            return Err(GateError::InvalidUpstreamDnsTtl);
+        }
         if uri
             .path_and_query()
             .is_some_and(|path| path.as_str() != "/")
@@ -148,16 +162,33 @@ impl Upstream {
             None if authority.as_str() == raw_host => default_port,
             None => return Err(GateError::InvalidUpstream),
         };
-        let addresses: Box<[_]> = timeout(limits.handshake_timeout, lookup_host((host, port)))
-            .await
-            .map_err(|_| GateError::UpstreamResolveTimeout)?
-            .map_err(GateError::UpstreamResolve)?
-            .collect();
+        let literal = host.parse::<IpAddr>().ok();
+        let addresses = match literal {
+            Some(ip) => vec![SocketAddr::new(ip, port)],
+            None => timeout(limits.handshake_timeout, resolve(host, port))
+                .await
+                .map_err(|_| GateError::UpstreamResolveTimeout)?
+                .map_err(GateError::UpstreamResolve)?,
+        };
         if addresses.is_empty() {
             return Err(GateError::UpstreamNoAddresses);
         }
         let authority =
             HeaderValue::from_str(authority.as_str()).map_err(|_| GateError::InvalidUpstream)?;
+        let addresses = Arc::new(ArcSwap::from_pointee(addresses));
+        let dns_refresh = literal.is_none().then(|| {
+            let host: Arc<str> = Arc::from(host);
+            let lookup_host = Arc::clone(&host);
+            tokio::spawn(refresh_addresses(
+                addresses.clone(),
+                host,
+                limits,
+                move || {
+                    let host = Arc::clone(&lookup_host);
+                    async move { resolve(&host, port).await }
+                },
+            ))
+        });
         let connector = Connector(Arc::new(UpstreamTransport {
             addresses,
             transport,
@@ -179,6 +210,7 @@ impl Upstream {
             origin: uri,
             authority,
             client,
+            dns_refresh,
         })
     }
 
@@ -197,12 +229,45 @@ impl Upstream {
     }
 }
 
+async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    Ok(lookup_host((host, port)).await?.collect())
+}
+
+async fn refresh_addresses(
+    addresses: Arc<ArcSwap<Vec<SocketAddr>>>,
+    host: Arc<str>,
+    limits: GateLimits,
+    mut resolve: impl AsyncFnMut() -> io::Result<Vec<SocketAddr>>,
+) {
+    loop {
+        sleep(limits.upstream_dns_ttl).await;
+        let lookup = resolve();
+        tokio::pin!(lookup);
+        match timeout(limits.handshake_timeout, &mut lookup).await {
+            Ok(Ok(next)) if !next.is_empty() => {
+                if next.as_slice() != addresses.load().as_slice() {
+                    tracing::debug!(%host, address_count = next.len(), "upstream DNS addresses updated");
+                    addresses.store(Arc::new(next));
+                }
+            }
+            Ok(Ok(_)) => tracing::warn!(%host, "upstream DNS returned no addresses"),
+            Ok(Err(error)) => tracing::warn!(%host, %error, "upstream DNS refresh failed"),
+            Err(_) => {
+                tracing::warn!(%host, "upstream DNS refresh timed out");
+                // The system resolver may still be running. Wait for it to finish
+                // before starting another lookup and discard the late result.
+                let _ = lookup.await;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Connector(Arc<UpstreamTransport>);
 
 #[derive(Debug)]
 struct UpstreamTransport {
-    addresses: Box<[SocketAddr]>,
+    addresses: Arc<ArcSwap<Vec<SocketAddr>>>,
     transport: Transport,
     limits: GateLimits,
     route_connections: Arc<Semaphore>,
@@ -233,13 +298,16 @@ impl UpstreamTransport {
         });
         let [route, global] = permits;
         let permits = [route?, global?];
-        let socket = timeout(
-            self.limits.handshake_timeout,
-            TcpStream::connect(self.addresses.as_ref()),
-        )
-        .await
-        .map_err(|_| UpstreamError::ConnectTimeout)?
-        .map_err(UpstreamError::Tcp)?;
+        let socket = {
+            let addresses = self.addresses.load_full();
+            timeout(
+                self.limits.handshake_timeout,
+                TcpStream::connect(addresses.as_slice()),
+            )
+            .await
+            .map_err(|_| UpstreamError::ConnectTimeout)?
+            .map_err(UpstreamError::Tcp)?
+        };
         let _ = socket.set_nodelay(true);
         let peer = socket.peer_addr().ok();
         let (io, h2): (Pin<Box<dyn AsyncIo>>, bool) = match &self.transport {
@@ -328,5 +396,62 @@ impl AsyncWrite for UpstreamIo {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.io.as_mut().poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{task::yield_now, time::advance};
+
+    #[tokio::test(start_paused = true)]
+    async fn dns_refresh_retains_last_good_addresses_until_a_timely_success() {
+        let original = SocketAddr::from(([127, 0, 0, 1], 80));
+        let replacement = SocketAddr::from(([127, 0, 0, 2], 80));
+        let late = SocketAddr::from(([127, 0, 0, 3], 80));
+        let addresses = Arc::new(ArcSwap::from_pointee(vec![original]));
+        let snapshot = addresses.load_full();
+        let limits = GateLimits::default();
+        let mut attempt = 0;
+        let lookup = async move || {
+            attempt += 1;
+            match attempt {
+                1 => Err(io::ErrorKind::NotFound.into()),
+                2 => Ok(Vec::new()),
+                3 => {
+                    sleep(limits.upstream_dns_ttl * 2).await;
+                    Ok(vec![late])
+                }
+                _ => Ok(vec![replacement]),
+            }
+        };
+        let task = tokio::spawn(refresh_addresses(
+            addresses.clone(),
+            Arc::from("upstream.example"),
+            limits,
+            lookup,
+        ));
+        yield_now().await;
+        for _ in 0..3 {
+            advance(limits.upstream_dns_ttl).await;
+            yield_now().await;
+            assert_eq!(addresses.load().as_slice(), &[original]);
+        }
+        advance(limits.handshake_timeout).await;
+        yield_now().await;
+        advance(limits.upstream_dns_ttl).await;
+        yield_now().await;
+        assert_eq!(addresses.load().as_slice(), &[original]);
+
+        advance(limits.upstream_dns_ttl - Duration::from_secs(1)).await;
+        yield_now().await;
+        assert_eq!(addresses.load().as_slice(), &[original]);
+
+        advance(limits.upstream_dns_ttl).await;
+        yield_now().await;
+        assert_eq!(addresses.load().as_slice(), &[replacement]);
+        assert_eq!(snapshot.as_slice(), &[original]);
+        task.abort();
     }
 }

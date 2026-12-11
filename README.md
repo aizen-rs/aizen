@@ -136,6 +136,12 @@ aizen gate \
   --write-timeout 30 --shutdown-timeout 15
 ```
 
+The gateway refreshes upstream hostnames every 30 seconds by default. Use
+`--upstream-dns-ttl <SECONDS>` to change the interval for both single-upstream
+and TOML configurations. A failed lookup keeps the last successful addresses.
+New upstream TCP connections use the latest addresses, while pooled connections
+remain eligible for reuse. IP-literal upstreams skip DNS refresh.
+
 ### Multiple TLS virtual hosts
 
 In v0.2.0, pass `--config gate.toml` to load exact SNI routes. Certificate and CA paths are relative to the configuration file.

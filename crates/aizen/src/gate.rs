@@ -58,6 +58,9 @@ pub(crate) struct GateArgs {
     /// Deadline in seconds for each TCP connect or TLS handshake.
     #[arg(long, default_value = "5")]
     handshake_timeout: NonZeroU64,
+    /// Interval in seconds between upstream hostname lookups.
+    #[arg(long, default_value = "30")]
+    upstream_dns_ttl: NonZeroU64,
     /// Read idle and HTTP header deadline in seconds.
     #[arg(long, default_value = "30")]
     read_timeout: NonZeroU64,
@@ -151,6 +154,7 @@ pub(crate) async fn run(args: GateArgs) -> Result<(), Box<dyn Error>> {
     let limits = GateLimits {
         max_connections: args.max_connections,
         handshake_timeout: Duration::from_secs(args.handshake_timeout.get()),
+        upstream_dns_ttl: Duration::from_secs(args.upstream_dns_ttl.get()),
         read_timeout: Duration::from_secs(args.read_timeout.get()),
         write_timeout: Duration::from_secs(args.write_timeout.get()),
         shutdown_timeout: Duration::from_secs(args.shutdown_timeout.get()),
