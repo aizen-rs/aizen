@@ -1,4 +1,13 @@
-target
+target/
 docs/
 
+.claude/
+.codex/
+.gemini/
+
 AGENTS.md
+
+.agents/
+/aizen-code.txt
+
+/crates.zip
