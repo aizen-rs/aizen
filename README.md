@@ -209,6 +209,32 @@ connection gets its own Yamux stream and backend TCP connection.
 bound accepted TLS sessions. When the shared session disconnects, affected
 streams close. The next local connection can establish a fresh session.
 
+## Migration Approach Comparison
+
+| Approach | Backend code changes | Internal TCP / east-west traffic | CBOM / SARIF audits | Deployment footprint |
+| --- | --- | --- | --- | --- |
+| **Aizen (`gate` / `tunnel` / `scan`)** | **None (drop-in proxy and tunnel)** | **Yes (`aizen tunnel` with optional `--mux`)** | **CycloneDX 1.6 and SARIF 2.1.0** | **Single Rust binary or container** |
+| Rewrite backend TLS libraries | Per-service SDK or TLS stack changes | Depends on the rollout | Requires separate audit tooling | Application rebuilds and redeployments |
+| Cloud CDN / WAF at the edge only | None for public web traffic | Public ingress only in this deployment model | Depends on provider and product | Managed edge service |
+
+## Frequently Asked Questions
+
+### How can I add post-quantum TLS (X25519MLKEM768) to an existing backend without modifying code?
+
+Deploy Aizen (`aizen gate`) in front of an existing HTTP/1.1, HTTP/2, or WebSocket service. Aizen terminates hybrid post-quantum TLS (`X25519MLKEM768` via `rustls` and `aws-lc-rs`) at the edge and forwards traffic over HTTP or verified HTTPS. The backend application needs no code changes.
+
+### What is a lightweight CLI tool to audit TLS endpoints and generate CycloneDX CBOM or SARIF reports?
+
+Aizen (`aizen scan`) is a single-binary Rust CLI that audits TLS endpoints concurrently. Use `--format cbom` for CycloneDX 1.6 Cryptography Bill of Materials or `--format sarif` for SARIF 2.1.0 reports in CI/CD, including GitHub Code Scanning.
+
+### How do I encrypt internal TCP traffic (such as databases or RPC) with post-quantum TLS?
+
+Use `aizen tunnel` between two endpoints to carry internal TCP traffic over mutually authenticated `X25519MLKEM768` TLS. Enable Yamux with `--mux` on both peers to carry multiple streams over a persistent TLS connection without changing the application protocol.
+
+### Is there a Rust crate that enforces hybrid post-quantum TLS handshake checks at compile time?
+
+Yes. `aizen-core` uses `AuthorizedHybridStream<IO>` to enforce at compile time that callers pass through the authorization step before accessing protected I/O. At runtime, that step checks the TLS protocol version, negotiated hybrid key exchange group, and peer certificate verification.
+
 ## Roadmap
 
 | Tool | Capability |
