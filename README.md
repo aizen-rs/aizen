@@ -34,10 +34,10 @@ Download the archive and its SHA-256 checksum from [GitHub Releases](https://git
 | Linux x86-64 | `x86_64-unknown-linux-gnu` |
 | Linux ARM64 | `aarch64-unknown-linux-gnu` |
 
-For example, to install v0.2.0 on macOS Apple Silicon once its release assets are available:
+For example, to install v0.3.0 on macOS Apple Silicon once its release assets are available:
 
 ```sh
-version=v0.2.0
+version=v0.3.0
 target=aarch64-apple-darwin
 package="aizen-${version}-${target}"
 base_url="https://github.com/aizen-rs/aizen/releases/download/${version}"
@@ -53,17 +53,17 @@ Add `$HOME/.local/bin` to your `PATH` if needed, then run `aizen --version`.
 
 ### Cargo
 
-Once version `0.2.0` is available on crates.io, install the CLI with:
+Once version `0.3.0` is available on crates.io, install the CLI with:
 
 ```sh
-cargo install aizen --version 0.2.0 --locked
+cargo install aizen --version 0.3.0 --locked
 ```
 
 To install from a checkout of this repository, run `cargo install --path crates/aizen --locked`.
 
 ### Use `aizen-core` as a library
 
-Add the crate with `cargo add aizen-core@0.2.0`. The following example lists the key exchange groups offered under the hybrid-preferred policy.
+Add the crate with `cargo add aizen-core@0.3.0`. The following example lists the key exchange groups offered under the hybrid-preferred policy.
 
 ```rust
 use aizen_core::{crypto::key_exchange_groups, policy::NegotiationPolicy};

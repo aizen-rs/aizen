@@ -17,13 +17,13 @@ pkg-fmt = "tgz"
 
 [dependencies]
 time.workspace = true
-aizen-core = { path = "../aizen-core", version = "0.2.0" }
-aizen-gate = { path = "../aizen-gate", version = "0.2.0" }
-aizen-tunnel = { path = "../aizen-tunnel", version = "0.2.0" }
+aizen-core = { path = "../aizen-core", version = "0.3.0" }
+aizen-gate = { path = "../aizen-gate", version = "0.3.0" }
+aizen-tunnel = { path = "../aizen-tunnel", version = "0.3.0" }
 hyper.workspace = true
 rustls-pki-types.workspace = true
 tracing-subscriber.workspace = true
-aizen-scan = { path = "../aizen-scan", version = "0.2.0" }
+aizen-scan = { path = "../aizen-scan", version = "0.3.0" }
 clap.workspace = true
 futures-util.workspace = true
 rustls.workspace = true

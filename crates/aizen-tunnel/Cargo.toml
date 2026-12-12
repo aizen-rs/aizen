@@ -11,7 +11,7 @@ keywords = ["pqc", "post-quantum", "cryptography", "security", "tls"]
 categories = ["cryptography", "network-programming"]
 
 [dependencies]
-aizen-core = { path = "../aizen-core", version = "0.2.0" }
+aizen-core = { path = "../aizen-core", version = "0.3.0" }
 rustls-pki-types.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
