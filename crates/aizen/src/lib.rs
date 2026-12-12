@@ -7,16 +7,28 @@
 //! # CLI Quick Start
 //!
 //! ```bash
-//! # Audit TLS endpoints and export a CycloneDX 1.6 CBOM
+//! # Audit TLS endpoints; JSON, CycloneDX 1.6 CBOM, and SARIF 2.1.0 are supported
 //! aizen scan example.com --format cbom
+//! aizen scan example.com --format sarif
 //!
-//! # Run the SNI multi-routing HTTP/1.1 & HTTP/2 reverse proxy
+//! # Run the SNI multi-routing HTTP/1.1 and HTTP/2 reverse proxy
 //! aizen gate --listen 0.0.0.0:8443 --config gate.toml
+//! # Optional upstream DNS refresh interval, metrics listener, and client CA
+//! aizen gate --upstream-dns-ttl 30 --metrics-listen 127.0.0.1:9090 \
+//!   --client-ca client-ca.pem
 //!
 //! # Forward TCP traffic over mutually authenticated hybrid TLS
 //! aizen tunnel server --listen 0.0.0.0:9443 --target 127.0.0.1:8080 \
 //!   --cert server.pem --key server.key --ca-cert ca.pem
+//! # Optional Yamux multiplexing (enable on both tunnel client and server)
+//! aizen tunnel client --mux --listen 127.0.0.1:7000 --remote tunnel.example.com:9443 \
+//!   --cert client.pem --key client.key --ca-cert ca.pem
 //! ```
+//!
+//! The gateway also supports HTTP/1.1 WebSocket upgrades as bidirectional streams.
+//! For TOML virtual-host routes, configure `client_ca = "client-ca.pem"` on a
+//! route to require and validate downstream client certificates. `--client-ca`
+//! applies the same check to the single-upstream CLI configuration.
 //!
 //! # Library Crates
 //!

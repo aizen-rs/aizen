@@ -81,6 +81,7 @@ fn main() {
 aizen scan your-service.example --timeout 5
 aizen scan --file targets.txt --concurrency 16 --format json
 aizen scan --file targets.txt --format cbom > crypto-bom.json
+aizen scan --file targets.txt --format sarif > tls-findings.sarif
 aizen scan internal.example:8443 --ca-cert private-root.pem --fail-on-vulnerable
 ```
 
@@ -175,11 +176,11 @@ Each connection stays on the route selected by SNI. A request for a different ho
 
 Use `aizen gate --help` for the connection, request, stream and header limits.
 
-The v0.3.0 development version also supports HTTP/1.1 WebSocket upgrades and
-downstream client certificate authentication. Configure `--client-ca client-ca.pem`
-for a single upstream or `client_ca = "client-ca.pem"` on a TOML route.
-To expose Prometheus metrics on a separate listener, pass
-`--metrics-listen 127.0.0.1:9090` and scrape `/metrics`.
+The current development version also supports HTTP/1.1 WebSocket upgrades as
+bidirectional streams and downstream client certificate authentication.
+Configure `--client-ca client-ca.pem` for a single upstream or
+`client_ca = "client-ca.pem"` on a TOML route. To expose Prometheus metrics on a
+separate listener, pass `--metrics-listen 127.0.0.1:9090` and scrape `/metrics`.
 
 ## Tunnel quickstart
 
