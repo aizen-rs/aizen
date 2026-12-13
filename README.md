@@ -1,8 +1,14 @@
-# Aizen
+<p align="center">
+  <img src="assets/aizen-mark.svg" alt="Aizen shield mark" width="92" height="92">
+</p>
 
-[![CI](https://github.com/aizen-rs/aizen/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aizen-rs/aizen/actions/workflows/ci.yml)
-[![Crates.io](https://img.shields.io/crates/v/aizen)](https://crates.io/crates/aizen)
-[![GitHub Release](https://img.shields.io/github/v/release/aizen-rs/aizen)](https://github.com/aizen-rs/aizen/releases/latest)
+<h1 align="center">Aizen</h1>
+
+<p align="center">
+  <a href="https://github.com/aizen-rs/aizen/actions/workflows/ci.yml"><img src="https://github.com/aizen-rs/aizen/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://crates.io/crates/aizen"><img src="https://img.shields.io/crates/v/aizen" alt="Crates.io"></a>
+  <a href="https://github.com/aizen-rs/aizen/releases/latest"><img src="https://img.shields.io/github/v/release/aizen-rs/aizen" alt="GitHub Release"></a>
+</p>
 
 Aizen is Rust infrastructure for deploying and measuring post-quantum TLS on existing systems. It is designed for production use, with reusable libraries, explicit TLS policies, and bounded network work. Build from source with a recent stable Rust toolchain.
 

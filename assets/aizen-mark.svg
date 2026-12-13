@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="250 250 1548 1548" fill="#111827" role="img" aria-labelledby="title">
+  <title id="title">Aizen shield mark</title>
+  <path fill-rule="evenodd" d="M1024 474 1498 1338H1332L1240 1170H808L716 1338H550ZM1024 766 881 1028H1167Z"/>
+  <g id="shield-half">
+    <path d="M1003 290V424L525 639 399 560Z
+             M378 598 506 678C510 875 544 1046 597 1164L522 1305C422 1111 379 869 378 598Z
+             M564 1381H723C807 1472 902 1549 1003 1606V1758C825 1661 666 1523 564 1381Z
+             M537 671 680 597 933 551 904 605Z
+             M537 694 695 989 666 1043 546 814Z
+             M824 1222 1012 1571 928 1519 797 1276Z"/>
+  </g>
+  <use href="#shield-half" transform="translate(2048 0) scale(-1 1)"/>
+</svg>
