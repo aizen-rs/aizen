@@ -66,3 +66,30 @@ impl ProbeError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ProbeError;
+    use std::io;
+
+    #[test]
+    fn tcp_timeout_maps_to_tcp_timeout() {
+        let error = ProbeError::from_tcp_io(io::Error::from(io::ErrorKind::TimedOut));
+        assert!(matches!(error, ProbeError::TcpTimeout));
+    }
+
+    #[test]
+    fn tcp_refused_maps_to_tcp_refused() {
+        let error = ProbeError::from_tcp_io(io::Error::from(io::ErrorKind::ConnectionRefused));
+        assert!(matches!(error, ProbeError::TcpRefused));
+    }
+
+    #[test]
+    fn other_tcp_errors_keep_their_message() {
+        let error =
+            ProbeError::from_tcp_io(io::Error::new(io::ErrorKind::AddrInUse, "address in use"));
+        assert!(
+            matches!(error, ProbeError::TcpConnection(message) if message.contains("address in use"))
+        );
+    }
+}
